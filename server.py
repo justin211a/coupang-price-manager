@@ -177,6 +177,139 @@ def check_floor_guard(final_price, effective_floor):
     return final_price >= effective_floor
 
 
+# ==================== 직원 오조작 가드 (2026-08-10, 대표 지시) ====================
+# 배경: 이 서비스의 안전망은 be_floor 하나뿐이었다. 경쟁가 오타·할인율 오입력·낡은 경쟁가로
+#   목표가가 붕괴해도 막는 코드가 전무했다(급락 가드 grep 0건). 게다가 2026-08-10 NMN 원가바닥을
+#   영업원가에서 제품원가로 낮추면서 그 유일한 안전망이 더 내려가 오조작의 파괴력이 커졌다.
+#   (예: 경쟁가 60,740을 6,074로 오타 → 6병이 바닥선까지 자동 급락)
+#   위키 money-machine §4-3 "1회 변경 ±20~30% 상한" 정책을 여기서 코드화한다.
+# 원가 절대값은 어떤 메시지에도 노출하지 않는다(기밀) — 상한가 대비 비율로만 말한다.
+COMPETITOR_MAX_AGE_HOURS = int(os.environ.get('COMPETITOR_MAX_AGE_HOURS', '24'))
+PRICE_DROP_GUARD_RATIO = 0.75       # 목표가 < max_price×0.75 → 발행 보류(사람 확인)
+EXTRA_DISCOUNT_MAX_PCT = 30         # 추가 할인율 상한(%)
+PRICE_GAP_MAX = 10000               # 경쟁가 대비 갭 상한(원)
+COMPETITOR_JUMP_RATIO = 0.5         # 경쟁가 입력이 직전값 대비 ±50% 밖이면 거부
+
+
+def get_competitor_freshness(group):
+    """그룹 대표 경쟁가의 신선도 판정 — be_floor 게이트와 같은 무결성 패턴.
+
+    낡은 경쟁가로 목표가를 계산하면 시장과 무관한 가격이 자동 발행된다.
+    실측(2026-08-10): prime_nmn 경쟁가가 2026-07-13 값에 28일 고착돼 있었는데
+    경고 한 줄 없이 그 값으로 매 사이클 가격이 정해지고 있었다.
+    returns {"ok": bool, "price": int|None, "reason": str}"""
+    comps = group.get('competitors') or []
+    if not comps:
+        return {"ok": False, "price": None, "reason": "경쟁사 미등록"}
+    c0 = comps[0] if isinstance(comps[0], dict) else {}
+    price = c0.get('last_price')
+    if not price:
+        return {"ok": False, "price": None, "reason": "경쟁사 가격 없음"}
+    ts = _parse_iso_ts(c0.get('last_checked'))
+    if ts is None:
+        return {"ok": False, "price": None,
+                "reason": f"경쟁가 확인시각 없음/파싱불가 ({c0.get('last_checked')!r})"}
+    age_h = (get_kst_now() - ts).total_seconds() / 3600.0
+    if age_h > COMPETITOR_MAX_AGE_HOURS:
+        return {"ok": False, "price": None,
+                "reason": (f"경쟁가 stale ({age_h:.0f}h > {COMPETITOR_MAX_AGE_HOURS}h, "
+                           f"마지막 확인 {c0.get('last_checked')}) — 크롤 점검 필요")}
+    return {"ok": True, "price": int(price), "reason": ""}
+
+
+def drop_guard_anchor(max_price, current_price):
+    """급락 판정의 기준가. 상한가와 직전 발행가 중 '낮은 쪽'.
+
+    왜 낮은 쪽인가 — 둘 중 하나만 쓰면 정상 케이스를 오탐한다(실측 대조):
+      · 상한가만 쓰면: 상한가가 낡아 실판매가와 벌어진 상품이 걸린다
+        (프라임_스페르미딘 1병 = 실판매 28,170 vs 상한 50,000 → 56% 로 오탐)
+      · 직전가만 쓰면: 정가에서 첫 쿠폰을 내는 신규 옵션이 전부 걸린다
+        (TERA NMN 6개입 420,000 → 299,900 = -29% 는 정상 첫 발행)
+    낮은 쪽을 기준 삼으면 두 정상 케이스는 통과하고, 자릿수 오류만 남는다."""
+    cands = [p for p in (max_price, current_price) if p and p < 999999]
+    return min(cands) if cands else None
+
+
+def check_drop_guard(target_price, max_price, current_price=None):
+    """목표가가 기준가 대비 과도하게 낮은지. (True=통과, False=보류)
+
+    한계(정직 표기): 자릿수 수준의 오류는 잡지만, 임계 미만의 완만한 오입력
+    (예: 할인율 3→10)은 통과한다. 그 구간까지 막으려면 정상적인 경쟁 대응도 함께 막힌다."""
+    if target_price is None:
+        return False
+    anchor = drop_guard_anchor(max_price, current_price)
+    if anchor is None:
+        return True
+    return target_price >= anchor * PRICE_DROP_GUARD_RATIO
+
+
+def validate_product_settings(pv, product_key=''):
+    """직원이 저장하려는 상품 설정값 검증. 문제 있으면 사람이 읽을 에러 문자열, 없으면 None.
+
+    저장 단계에서 막는다 — 발행 시점에 막으면 이미 config 가 오염된 뒤다."""
+    if not isinstance(pv, dict):
+        return None
+    label = f"[{product_key}] " if product_key else ""
+
+    ed = pv.get('extra_discount')
+    if ed is not None:
+        try:
+            ed = float(ed)
+        except (TypeError, ValueError):
+            return f"{label}추가 할인율이 숫자가 아닙니다: {pv.get('extra_discount')!r}"
+        if ed < 0 or ed > EXTRA_DISCOUNT_MAX_PCT:
+            return (f"{label}추가 할인율 {ed:g}% 는 허용 범위(0~{EXTRA_DISCOUNT_MAX_PCT}%)를 벗어납니다. "
+                    f"자릿수를 확인하세요.")
+
+    mn = pv.get('min_price')
+    mx = pv.get('max_price')
+    if mx is not None and mx == 0:
+        return (f"{label}최고가 0 은 '상한 없음'으로 동작해 가격이 무제한이 됩니다. "
+                f"실제 상한가를 입력하세요.")
+    if mn is not None and mx:
+        try:
+            if int(mn) >= int(mx):
+                return f"{label}최저가({int(mn):,})가 최고가({int(mx):,}) 이상입니다."
+        except (TypeError, ValueError):
+            return f"{label}최저가/최고가가 숫자가 아닙니다."
+
+    orig = pv.get('original_price')
+    if mx and orig:
+        try:
+            if int(mx) > int(orig):
+                return f"{label}최고가({int(mx):,})가 정가({int(orig):,})보다 높습니다."
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def validate_group_settings(data):
+    """그룹 레벨 설정값 검증. 문제 있으면 에러 문자열, 없으면 None."""
+    if not isinstance(data, dict):
+        return None
+    gap = data.get('price_gap')
+    if gap is not None:
+        try:
+            gap = int(gap)
+        except (TypeError, ValueError):
+            return f"가격 갭이 숫자가 아닙니다: {data.get('price_gap')!r}"
+        if gap < 0 or gap > PRICE_GAP_MAX:
+            return f"가격 갭 {gap:,}원 은 허용 범위(0~{PRICE_GAP_MAX:,}원)를 벗어납니다."
+    mm = data.get('min_margin_krw')
+    if mm is not None:
+        try:
+            mm = int(mm)
+        except (TypeError, ValueError):
+            return f"최소 기여이익이 숫자가 아닙니다: {data.get('min_margin_krw')!r}"
+        if mm < 0:
+            return "최소 기여이익은 음수일 수 없습니다."
+    for pk, pv in (data.get('products') or {}).items():
+        err = validate_product_settings(pv, pk)
+        if err:
+            return err
+    return None
+
+
 # ==================== 보호 쿠폰 가드 (2026-07-18) ====================
 # 수동 관리 특가쿠폰(예: 알파CD)이 자동화(cleanup_group_coupons / [CIR08] 자동파기)에
 # 의해 파기되지 않도록, 그룹 config의 protected_coupon_patterns(이름 부분일치 리스트)에
@@ -312,8 +445,56 @@ def load_config():
     return config
 
 
-def save_config(config):
+# 사람이 정하는 정책 필드 — 자동 사이클은 이 값을 만들지도, 바꾸지도 않는다.
+# (auto-check 는 current_price·경쟁가·쿠폰상태만 갱신한다)
+POLICY_GROUP_KEYS = ('min_margin_krw', 'price_gap', 'price_direction', 'auto_mode', 'enabled')
+POLICY_PRODUCT_KEYS = ('min_price', 'max_price', 'extra_discount', 'original_price')
+
+
+def overlay_preserved_fields(config, cur, preserve_policy=False):
+    """저장 직전, GCS 현재본(cur)의 '남이 소유한 필드'를 config 위에 덮어쓴다(in-place).
+
+    - be_floor_map/be_floor_updated: 항상 보존 (producer 소유, 서비스는 읽기 전용)
+    - 정책 필드: preserve_policy=True 일 때만 보존 (사람 소유, 기계는 읽기 전용)
+    순수 로직이라 단위 검증 가능. cur 가 dict 아니면 아무것도 안 한다."""
+    if not isinstance(cur, dict) or not isinstance(config, dict):
+        return config
+    cur_groups = cur.get('product_groups') or {}
+    for gk, g in (config.get('product_groups') or {}).items():
+        if not isinstance(g, dict):
+            continue
+        cg = cur_groups.get(gk)
+        if not isinstance(cg, dict):
+            continue
+        for key in ('be_floor_map', 'be_floor_updated'):
+            if key in cg:
+                g[key] = cg[key]
+        if not preserve_policy:
+            continue
+        for pkey in POLICY_GROUP_KEYS:
+            if pkey in cg:
+                g[pkey] = cg[pkey]
+        cur_prods = cg.get('products') or {}
+        for prod_key, prod in (g.get('products') or {}).items():
+            cur_prod = cur_prods.get(prod_key)
+            if isinstance(prod, dict) and isinstance(cur_prod, dict):
+                for pkey in POLICY_PRODUCT_KEYS:
+                    if pkey in cur_prod:
+                        prod[pkey] = cur_prod[pkey]
+    return config
+
+
+def save_config(config, preserve_policy=False):
     """설정 파일 저장 (GCS + 로컬 둘 다).
+
+    ★ preserve_policy (2026-08-10) ★
+    자동 사이클(auto-check/크롤/발행)은 config 를 시작 시점에 load 한 뒤 수 분간 돌면서
+    루프마다 save_config 를 부른다. 그 사이 사람이 UI 에서 최저가·할인율을 바꾸면
+    사이클이 '로드 당시의 낡은 값' 으로 통째 되돌려버린다 — 조용한 유실이라 아무도 모른다.
+    (2026-07-30 에 be_floor 만 같은 이유로 보존 처리했는데, 정책 필드는 무방비로 남아 있었다.
+     2026-08-10 실측: min_price·min_margin_krw 를 넣은 지 2분 만에 사이클이 되돌림.)
+    자동 경로는 preserve_policy=True 로 호출해 정책 필드를 GCS 현재본에서 다시 읽어 보존한다.
+    사람이 설정을 바꾸는 엔드포인트는 기본값(False) 그대로 — 편집이 정상 반영돼야 하므로.
 
     ★ be_floor 보존(lost-update 방지, 2026-07-30) ★
     be_floor_map/be_floor_updated 는 클로비 배치(be_floor_producer)가 GCS 에만 심는
@@ -326,19 +507,9 @@ def save_config(config):
     if HAS_GCS:
         try:
             cur = load_from_gcs(GCS_CONFIG_PATH)
-            if isinstance(cur, dict):
-                cur_groups = cur.get('product_groups', {})
-                for gk, g in config.get('product_groups', {}).items():
-                    if not isinstance(g, dict):
-                        continue
-                    cg = cur_groups.get(gk)
-                    if isinstance(cg, dict):
-                        if 'be_floor_map' in cg:
-                            g['be_floor_map'] = cg['be_floor_map']
-                        if 'be_floor_updated' in cg:
-                            g['be_floor_updated'] = cg['be_floor_updated']
+            overlay_preserved_fields(config, cur, preserve_policy)
         except Exception as e:
-            print(f"[Config] be_floor 보존 병합 스킵(비차단): {e}")
+            print(f"[Config] be_floor/정책 보존 병합 스킵(비차단): {e}")
 
     # 1. 로컬 저장 (백업)
     with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
@@ -2036,7 +2207,12 @@ def update_product_group(group_key):
         return jsonify({"error": f"제품 그룹을 찾을 수 없습니다: {group_key}"}), 404
     
     data = request.json
-    
+
+    # 입력값 검증 — 오조작은 저장 전에 막는다(발행 시점에 막으면 config 가 이미 오염됨)
+    err = validate_group_settings(data)
+    if err:
+        return jsonify({"error": err}), 400
+
     # Deep merge: products 안의 개별 필드만 업데이트 (기존 vendor_item_id 등 보존)
     existing = groups[group_key]
     for key, value in data.items():
@@ -2086,7 +2262,7 @@ def add_product_to_group(group_key):
     if product_key in groups[group_key]['products']:
         return jsonify({"error": f"이미 존재하는 상품: {product_key}"}), 400
     
-    groups[group_key]['products'][product_key] = {
+    new_product = {
         "name": data.get('name', f"{multiplier}개입"),
         "vendor_item_id": data.get('vendor_item_id', 0),
         "original_price": data.get('original_price', 0),
@@ -2096,14 +2272,26 @@ def add_product_to_group(group_key):
         "multiplier": multiplier,
         "extra_discount": data.get('extra_discount', 0)
     }
-    
+    err = validate_product_settings(new_product, product_key)
+    if err:
+        return jsonify({"error": err}), 400
+
+    groups[group_key]['products'][product_key] = new_product
+
     save_config(config)
     log_action("PRODUCT_ADD", f"상품 추가: {group_key}/{product_key}", data)
-    
+
+    # 신규 옵션은 be_floor 가 아직 없다(producer 는 하루 1회 11:30). 그 상태로 발행을 누르면
+    # "보류" 만 뜨고 직원은 이유를 모른다 → 무엇을 해야 하는지 응답에 실어 보낸다.
+    needs_floor = not isinstance(groups[group_key].get('be_floor_map'), dict) or \
+        groups[group_key]['be_floor_map'].get(product_key) is None
     return jsonify({
         "success": True,
         "product_key": product_key,
-        "group": groups[group_key]
+        "group": groups[group_key],
+        "warning": ("이 옵션은 원가바닥이 아직 산출되지 않아 다음 산출(매일 11:30) 전까지 "
+                    "쿠폰 발행이 보류됩니다. 즉시 반영하려면 원가바닥 산출을 1회 실행하세요.")
+                   if needs_floor else None
     })
 
 
@@ -2356,7 +2544,7 @@ def crawl_competitors(group_key):
     results = crawl_competitor_prices(group)
     
     # config에 업데이트된 가격 저장
-    save_config(config)
+    save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
     
     success_count = sum(1 for r in results if r['success'])
     
@@ -2423,10 +2611,28 @@ def update_competitor_price(group_key, comp_id):
     
     competitors = groups[group_key].get('competitors', [])
     updated = False
-    
+
     for comp in competitors:
         if comp.get('id') == comp_id:
-            comp['last_price'] = int(price)
+            # 오타 가드: 직전값 대비 ±50% 밖이면 거부. 경쟁가는 그룹 전체 목표가의 입력이라
+            # 자릿수 하나 틀리면 모든 옵션 가격이 한꺼번에 무너진다.
+            prev = comp.get('last_price')
+            try:
+                new_price = int(price)
+            except (TypeError, ValueError):
+                return jsonify({"error": f"경쟁사 가격이 숫자가 아닙니다: {price!r}"}), 400
+            if new_price <= 0:
+                return jsonify({"error": "경쟁사 가격은 0보다 커야 합니다."}), 400
+            if prev:
+                lo = int(prev * (1 - COMPETITOR_JUMP_RATIO))
+                hi = int(prev * (1 + COMPETITOR_JUMP_RATIO))
+                if not (lo <= new_price <= hi):
+                    return jsonify({
+                        "error": (f"경쟁사 가격 {new_price:,}원 이 직전값 {prev:,}원 대비 "
+                                  f"±{int(COMPETITOR_JUMP_RATIO*100)}% 범위({lo:,}~{hi:,})를 "
+                                  f"벗어납니다. 자릿수를 확인하세요.")
+                    }), 400
+            comp['last_price'] = new_price
             comp['last_checked'] = format_kst_datetime()
             updated = True
             break
@@ -2499,7 +2705,7 @@ def sync_group_prices(group_key):
                 "success": False
             })
     
-    save_config(config)
+    save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
     log_action("SYNC_PRICES", f"가격 동기화: {group_key}", results)
     
     return jsonify({
@@ -2648,11 +2854,24 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
     competitors = group.get('competitors', [])
     group_name = group.get('name', '')
     
-    # 경쟁사 가격 확인
-    competitor_price = competitors[0].get('last_price', 0) if competitors else 0
-    if not competitor_price:
+    # ★★★ 경쟁가 무결성 게이트 (2026-08-10) ★★★
+    # be_floor 게이트와 같은 원칙: 소스가 낡았으면 판정하지 않는다.
+    # 반드시 기존 쿠폰 파기(Step 1) 이전에 둔다 — 파기 후 막으면 가격이 정가로 튄다.
+    # 낡은 경쟁가일 때 '발행 자체를 막으면' 안 된다 — 쿠폰은 discount_hours(기본 4h) 후 만료되고
+    # 4시간 사이클이 재발행하는 구조라, 막는 순간 쿠폰이 만료돼 판매가가 정가로 튄다(=매출 사고).
+    # 그래서 stale 이면 '가격 동결': 낡은 경쟁가로 목표가를 새로 계산하지 않고,
+    # 직전에 발행했던 가격(current_price)으로 그대로 재발행한다. 판매는 지키고 판단만 멈춘다.
+    comp_status = get_competitor_freshness(group)
+    price_frozen = not comp_status["ok"]
+    freeze_reason = comp_status["reason"] if price_frozen else ""
+    competitor_price = comp_status["price"] or (
+        competitors[0].get('last_price', 0) if competitors and isinstance(competitors[0], dict) else 0)
+    if price_frozen:
+        print(f"[APPLY][FREEZE] {group_key}: 경쟁가 신뢰 불가 → 목표가 재계산 중단, "
+              f"직전 발행가로 동결 재발행 ({freeze_reason})")
+    elif not competitor_price:
         return jsonify({"error": "경쟁사 가격이 없습니다. 먼저 경쟁사 가격을 입력하세요."}), 400
-    
+
     price_gap = group.get('price_gap', 1000)
     price_direction = group.get('price_direction', 'lower')
     discount_hours = group.get('discount_hours', 4)
@@ -2776,18 +2995,51 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             continue
         
         # 목표 가격 계산
-        if price_direction == 'lower':
-            base_price = (competitor_price - price_gap) * multiplier
+        if price_frozen:
+            # 낡은 경쟁가 → 재계산 금지. 직전에 발행했던 가격을 그대로 쓴다.
+            frozen_price = product.get('current_price')
+            if not frozen_price:
+                results.append({
+                    "product": product.get('name', product_key),
+                    "success": False,
+                    "hold": True,
+                    "error": (f"보류: 경쟁사 가격을 신뢰할 수 없고({freeze_reason}) "
+                              f"직전 발행가도 없어 동결할 기준이 없습니다.")
+                })
+                continue
+            target_price = int(frozen_price)
         else:
-            base_price = (competitor_price + price_gap) * multiplier
-        
-        if extra_discount > 0:
-            target_price = round(base_price * (1 - extra_discount / 100) / 10) * 10
-        else:
-            target_price = round(base_price / 10) * 10
-        
+            if price_direction == 'lower':
+                base_price = (competitor_price - price_gap) * multiplier
+            else:
+                base_price = (competitor_price + price_gap) * multiplier
+
+            if extra_discount > 0:
+                target_price = round(base_price * (1 - extra_discount / 100) / 10) * 10
+            else:
+                target_price = round(base_price / 10) * 10
+
         # 안전장치 적용 (하한 = effective_floor = max(min_price, be_floor))
+        # 동결가에도 그대로 적용한다 — 원가가 오른 뒤라면 옛 가격도 원가밑일 수 있다.
         target_price = max(effective_floor, min(max_price, target_price))
+
+        # ★★★ 급락 가드 (2026-08-10) ★★★
+        # 목표가가 상한가 대비 25% 넘게 낮으면 사람 확인 없이는 발행하지 않는다.
+        # 경쟁가 오타·할인율 자릿수 오입력이 여기서 전부 걸린다. 원가 수치는 노출하지 않는다.
+        if not check_drop_guard(target_price, max_price, product.get('current_price')):
+            _anchor = drop_guard_anchor(max_price, product.get('current_price')) or 0
+            drop_pct = (1 - target_price / _anchor) * 100 if _anchor else 0
+            print(f"[APPLY][HOLD] {group_key}/{product_key}: 급락 가드 "
+                  f"(목표 {target_price:,} vs 기준 {_anchor:,}, -{drop_pct:.0f}%)")
+            results.append({
+                "product": product.get('name', product_key),
+                "success": False,
+                "hold": True,
+                "error": (f"보류: 목표가 {target_price:,}원이 기준가 {_anchor:,}원 대비 "
+                          f"{drop_pct:.0f}% 하락 (허용 {int((1-PRICE_DROP_GUARD_RATIO)*100)}%까지) — "
+                          f"경쟁사 가격·추가 할인율 입력을 확인하세요.")
+            })
+            continue
 
         # ★★★ 할인금액 = 실제 쿠팡 판매가 - 목표가격 (정가 아닌 판매가 기준!) ★★★
         discount_amount = actual_sale_price - target_price
@@ -2865,7 +3117,7 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                 "error": f"Exception: {str(e)}"
             })
     
-    save_config(config)
+    save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
     
     # 상품이 하나도 처리되지 않은 경우 → 명확한 실패
     if not results:
@@ -3767,7 +4019,7 @@ def sync_prices():
                 "success": False
             })
     
-    save_config(config)
+    save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
     log_action("SYNC_PRICES", f"가격 동기화 완료: {len([r for r in results if r['success']])}개 성공")
     
     return jsonify({
@@ -4322,7 +4574,7 @@ def generate_ai_insight(group_key):
     groups[group_key]['ai_insight']['last_date'] = get_today_kst()
     groups[group_key]['ai_insight']['last_time'] = format_kst_datetime()
     
-    save_config(config)
+    save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
     
     log_action("AI_INSIGHT", f"AI 인사이트 생성: {group_key}", {
         "optimal_price": optimal['price'],

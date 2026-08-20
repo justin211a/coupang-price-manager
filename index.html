@@ -117,6 +117,30 @@
     </div>
 </div>
 
+<!-- 모달: 병수별 상품 옵션 추가 -->
+<div id="add-product-modal" class="fixed inset-0 bg-black/50 hidden items-center justify-center z-50">
+    <div class="bg-gray-800 rounded-2xl p-6 max-w-md w-full mx-4">
+        <h3 class="font-bold text-xl mb-4">상품 옵션 추가</h3>
+        <div class="space-y-3">
+            <div class="grid grid-cols-2 gap-3">
+                <div><label class="text-gray-400 text-sm mb-1 block">병수</label><input type="number" id="new-prod-mult" min="1" placeholder="예: 1" class="w-full bg-gray-700 rounded-lg px-4 py-2"></div>
+                <div><label class="text-gray-400 text-sm mb-1 block">옵션 ID</label><input type="text" id="new-prod-vid" inputmode="numeric" placeholder="vendorItemId" class="w-full bg-gray-700 rounded-lg px-4 py-2"></div>
+            </div>
+            <div><label class="text-gray-400 text-sm mb-1 block">정가 (쿠팡 기준가)</label><input type="number" id="new-prod-orig" min="0" placeholder="예: 70000" class="w-full bg-gray-700 rounded-lg px-4 py-2"></div>
+            <div class="grid grid-cols-2 gap-3">
+                <div><label class="text-gray-400 text-sm mb-1 block">최저가</label><input type="number" id="new-prod-min" min="0" placeholder="예: 34500" class="w-full bg-gray-700 rounded-lg px-4 py-2"></div>
+                <div><label class="text-gray-400 text-sm mb-1 block">최고가</label><input type="number" id="new-prod-max" min="0" placeholder="예: 59900" class="w-full bg-gray-700 rounded-lg px-4 py-2"></div>
+            </div>
+            <p class="text-gray-500 text-xs">최저가·최고가는 자동 가격조정의 안전장치입니다. <b class="text-gray-400">최고가는 0으로 둘 수 없습니다</b> — 0 은 '상한 없음'이라 가격이 무제한이 됩니다.</p>
+            <p id="add-product-error" class="text-red-400 text-sm hidden"></p>
+        </div>
+        <div class="flex gap-2 mt-6">
+            <button onclick="createProduct()" class="flex-1 py-2 bg-green-600 hover:bg-green-500 rounded-lg font-bold">확인</button>
+            <button onclick="hideAddProductModal()" class="flex-1 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg">취소</button>
+        </div>
+    </div>
+</div>
+
 <script>
 let config = null;
 let activeGroupKey = '';
@@ -288,7 +312,7 @@ function renderPriceSettings() {
         <div class="flex justify-between items-center mb-6">
             <h2 class="font-bold text-xl">💰 가격 설정</h2>
             <div class="flex gap-2">
-                <button onclick="addProduct()" class="px-3 py-1 bg-green-600 hover:bg-green-500 rounded text-sm">+ 상품 추가</button>
+                <button onclick="showAddProductModal()" class="px-3 py-1 bg-green-600 hover:bg-green-500 rounded text-sm">+ 상품 추가</button>
                 <button onclick="syncPrices()" class="px-3 py-1 bg-blue-600 hover:bg-blue-500 rounded text-sm">🔄 쿠팡 가격 동기화</button>
             </div>
         </div>
@@ -595,7 +619,9 @@ async function syncPrices() {
 async function saveLimits(key) {
     const min = parseInt(document.getElementById(`min-${key}`).value) || 0;
     const max = parseInt(document.getElementById(`max-${key}`).value) || 0;
-    await api(`/api/product-groups/${activeGroupKey}`, 'PUT', { products: { [key]: { min_price: min, max_price: max } } });
+    const res = await api(`/api/product-groups/${activeGroupKey}`, 'PUT', { products: { [key]: { min_price: min, max_price: max } } });
+    // 서버 가드가 거절해도 화면만 저장된 척하면 직원은 반영된 줄 안다 — 거절은 그대로 보여준다.
+    if (res.error) { log('❌ ' + res.error); alert(res.error); renderPriceSettings(); return; }
     config.product_groups[activeGroupKey].products[key].min_price = min;
     config.product_groups[activeGroupKey].products[key].max_price = max;
     renderPriceSettings();
@@ -604,33 +630,76 @@ async function saveLimits(key) {
 
 async function saveExtraDiscount(key) {
     const extra = parseInt(document.getElementById(`extra-${key}`).value) || 0;
-    await api(`/api/product-groups/${activeGroupKey}`, 'PUT', { products: { [key]: { extra_discount: extra } } });
+    const res = await api(`/api/product-groups/${activeGroupKey}`, 'PUT', { products: { [key]: { extra_discount: extra } } });
+    if (res.error) { log('❌ ' + res.error); alert(res.error); renderPriceSettings(); return; }
     config.product_groups[activeGroupKey].products[key].extra_discount = extra;
     renderPriceSettings();
     log(`💾 ${key} 추가할인: ${extra}%`);
 }
 
-async function addProduct() {
-    const mult = prompt('병수를 입력하세요 (예: 1, 2, 3, 6):');
-    if (!mult || isNaN(mult) || parseInt(mult) < 1) return;
-    const multiplier = parseInt(mult);
-    const vid = prompt(`${multiplier}병 vendorItemId를 입력하세요:`);
-    if (!vid) return;
-    
+function showAddProductModal() {
+    ['new-prod-mult', 'new-prod-vid', 'new-prod-orig', 'new-prod-min', 'new-prod-max']
+        .forEach(id => { document.getElementById(id).value = ''; });
+    setAddProductError('');
+    const m = document.getElementById('add-product-modal');
+    m.classList.remove('hidden');
+    m.classList.add('flex');
+}
+
+function hideAddProductModal() {
+    const m = document.getElementById('add-product-modal');
+    m.classList.add('hidden');
+    m.classList.remove('flex');
+}
+
+function setAddProductError(msg) {
+    const el = document.getElementById('add-product-error');
+    el.textContent = msg || '';
+    el.classList.toggle('hidden', !msg);
+    return null;
+}
+
+// 빈칸을 0 으로 뭉개면 서버 가드가 그 0 을 '직원이 입력한 값'으로 읽는다.
+// 미입력은 반드시 null 로 구분한다.
+function addProductNum(id) {
+    const raw = (document.getElementById(id).value || '').replace(/[^0-9]/g, '');
+    return raw === '' ? null : parseInt(raw, 10);
+}
+
+async function createProduct() {
+    const multiplier = addProductNum('new-prod-mult');
+    const vid = addProductNum('new-prod-vid');
+    const orig = addProductNum('new-prod-orig');
+    const min = addProductNum('new-prod-min');
+    const max = addProductNum('new-prod-max');
+
+    // 서버 validate_product_settings 와 같은 규칙 — 왕복 전에 화면에서 먼저 알려준다.
+    if (multiplier === null || multiplier < 1) return setAddProductError('병수를 1 이상으로 입력하세요.');
+    if (vid === null || vid <= 0) return setAddProductError('옵션 ID(vendorItemId)를 입력하세요.');
+    if (orig === null || orig <= 0) return setAddProductError('정가를 입력하세요.');
+    if (max === null || max <= 0) return setAddProductError("최고가를 입력하세요. 0 은 '상한 없음'으로 동작해 가격이 무제한이 됩니다.");
+    if (min === null || min <= 0) return setAddProductError('최저가를 입력하세요. (원가 바닥선 + 최소 기여이익)');
+    if (min >= max) return setAddProductError(`최저가(${fmt(min)})가 최고가(${fmt(max)}) 이상입니다.`);
+    if (max > orig) return setAddProductError(`최고가(${fmt(max)})가 정가(${fmt(orig)})보다 높습니다.`);
+
     const res = await api(`/api/product-groups/${activeGroupKey}/products`, 'POST', {
         multiplier,
         name: `${multiplier}개입`,
-        vendor_item_id: parseInt(vid) || 0,
-        min_price: 0,
-        max_price: 0,
+        vendor_item_id: vid,
+        original_price: orig,
+        min_price: min,
+        max_price: max,
         extra_discount: 0
     });
-    
+
     if (res.success) {
+        hideAddProductModal();
         await loadConfig();
-        log(`✅ ${multiplier}병 상품 추가 완료`);
+        log(`✅ ${multiplier}병 옵션 추가: 정가 ${fmt(orig)}원 · 범위 ${fmt(min)}~${fmt(max)}원`);
+        // 신규 옵션은 원가바닥이 아직 없어 발행이 보류된다 — 서버가 알려주는 걸 직원에게 전달.
+        if (res.warning) { log('⚠️ ' + res.warning); alert('⚠️ ' + res.warning); }
     } else {
-        alert(res.error || '상품 추가 실패');
+        setAddProductError(res.error || '상품 추가 실패');
     }
 }
 

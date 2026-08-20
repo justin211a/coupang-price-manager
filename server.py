@@ -153,12 +153,57 @@ def get_be_floor_status(group, product_key, multiplier):
 # be_floor(손익분기, BQ 원가 파생) 위에 그룹별 최소기여이익(min_margin_krw)을 얹어
 # "판매가 - 할인 ≥ 바닥선" 을 병수 구간(1/3/6병)별로 강제한다. 위반 시 해당 구간 발행 차단.
 # 원가 절대값은 config/알림에 두지 않는다 — be_floor(파생 바닥) + min_margin(마진 여유)만 사용.
+
+# ★ min_margin_krw 미설정 기본값 (2026-08-20) ★
+# 왜 필요한가 — min_margin_krw 는 config 에 '있으면 쓰고 없으면 0' 이었다. 실측 결과 16개 그룹 중
+#   키를 가진 건 prime_nmn / prime_nmn_tera 2개뿐, 나머지 14개는 순수 손익분기(기여이익 0)가 바닥선이었다.
+#   지금 당장 새고 있진 않았다 — 대부분 행은 min_price 가 be_floor 보다 높아 min_price 가 구속조건이다.
+#   문제는 min_price 가 원가와 무연동인 사람 관리값이라는 것. 원가가 올라 be_floor 가 min_price 를
+#   추월하는 순간, 아무 경고 없이 기여이익 0원 바닥으로 내려앉는다(조용한 사고).
+# 왜 2,000원인가 — GCS 정본 실측 반사실 계산(2026-08-20):
+#   · 후보 1,000 / 2,000 / 3,000 중 어느 값을 넣어도 auto_mode ON + 키 미설정 15개 상품행은
+#     오늘 target_price 변동 0원(경쟁가 동결 시나리오·크롤러 복구 시나리오 둘 다).
+#   · 가장 여유가 얇은 행(prime_fisetin_tera 1병)의 be_floor 여유가 병당 3,420원. 3,000 은 그 88%를
+#     먹어 사실상 이미 구속에 가깝다 — 안전망이 아니라 가격정책이 돼버린다. 2,000 은 41%만 쓴다.
+#   · 3,000 은 NMN(1병 5~6만원대) 기준으로 잡힌 값이다. 마그네슘·스페르미딘(1병 3만원대)엔 과대.
+#   · 수동 발행 그룹까지 포함하면 3,000 은 최대 +12.6%, 2,000 은 최대 +8.4% 로 오늘 가격을 흔든다.
+# 명시적으로 min_margin_krw 를 지정한 그룹(NMN 3,000)은 그대로 — 이 기본값은 키가 '없을 때'만 쓴다.
+# 롤백 레버: 환경변수로 덮어쓸 수 있다(0 을 넣으면 종전 동작 = 순수 be_floor 바닥).
+DEFAULT_MIN_MARGIN_KRW = int(os.environ.get('DEFAULT_MIN_MARGIN_KRW', '2000'))
+
+
+def resolve_min_margin_krw(group):
+    """그룹의 '병당 최소기여이익'과 그 출처를 판정한다. be_floor 게이트와 같은 status-dict 패턴.
+
+    ★ 0 과 미설정은 다르다(글로벌 None 가드 룰) ★
+    `group.get('min_margin_krw') or DEFAULT` 로 뭉개면 안 된다 — 사람이 의도적으로 0 을 넣어
+    "이 그룹은 순수 손익분기까지 허용" 이라고 선언한 경우까지 기본값이 덮어써 버린다.
+    키 자체가 없을 때(None)만 기본값을 쓴다.
+
+    returns {"value": int, "is_default": bool, "reason": str}
+    """
+    if not isinstance(group, dict):
+        return {"value": DEFAULT_MIN_MARGIN_KRW, "is_default": True, "reason": "그룹 데이터 없음"}
+    mm = group.get('min_margin_krw')
+    if mm is None:
+        return {"value": DEFAULT_MIN_MARGIN_KRW, "is_default": True,
+                "reason": "config 에 min_margin_krw 키 없음(미설정)"}
+    try:
+        return {"value": int(mm), "is_default": False, "reason": ""}
+    except (TypeError, ValueError):
+        # 저장 단계(validate_group_settings)가 막지만, GCS 정본이 손으로 오염될 수 있다.
+        # 이 경우 0 으로 떨어뜨리면 조용히 바닥이 내려간다 → 기본값으로 올려 잡고 사유를 남긴다.
+        return {"value": DEFAULT_MIN_MARGIN_KRW, "is_default": True,
+                "reason": f"min_margin_krw 값 비정상({mm!r}) → 기본값 적용"}
+
+
 def compute_effective_floor(min_price, be_floor, min_margin_krw, multiplier):
     """
     유효 바닥선(원) = max(min_price, be_floor + min_margin_krw*병수).
       - be_floor: 손익분기 하한(원, 병수 반영된 pack 단위). None이면 min_price로 fallback
         (호출측은 be_floor 무효 시 이미 HOLD로 걸러야 함 — 이 함수는 순수계산만).
-      - min_margin_krw: 병당 최소기여이익(원). None/미설정 → 0 (하위호환, 순수 BE 바닥).
+      - min_margin_krw: 병당 최소기여이익(원). 호출측이 resolve_min_margin_krw 로 미리 확정해서
+        넘긴다(미설정 → DEFAULT_MIN_MARGIN_KRW). 이 함수의 None→0 은 최후 방어일 뿐이다.
     None 가드 명시(글로벌 룰).
     """
     mp = min_price if min_price is not None else 0
@@ -1956,7 +2001,63 @@ def get_config():
     # 버전 정보 추가
     config['_version'] = APP_VERSION
     config['_build_date'] = BUILD_DATE
+    # 병당 최소기여이익의 '실효값과 출처' 를 파생 필드로 실어 보낸다(2026-08-20).
+    # `_` 접두 = 응답 전용 파생값, 저장 안 됨(_version 과 같은 규약).
+    # 화면이 "미설정 → 기본값" 을 표시할 수 있게 하는 게 목적 — 사일런트로 두지 않는다.
+    for _g in (config.get('product_groups') or {}).values():
+        if not isinstance(_g, dict):
+            continue
+        _mm = resolve_min_margin_krw(_g)
+        _g['_min_margin_krw_effective'] = _mm["value"]
+        _g['_min_margin_krw_is_default'] = _mm["is_default"]
     return jsonify(config)
+
+
+@app.route('/api/margin-audit', methods=['GET'])
+@login_required
+def margin_audit():
+    """전 그룹의 병당 최소기여이익 설정 현황 감사 (읽기 전용, 2026-08-20).
+
+    왜 만드나 — 이 시스템의 진짜 문제는 min_margin_krw 가 0 인 것보다 '아무도 몰랐다' 는 점이었다.
+    16개 그룹 중 14개가 비어 있었는데 로그·화면·응답 어디에도 뜨지 않았다.
+    한 번의 GET 으로 '누가 설정돼 있고 누가 기본값으로 돌고 있는지' 를 볼 수 있게 한다.
+    원가 절대값은 노출하지 않는다(기밀 룰) — 설정 유무와 마진값만.
+    """
+    config = load_config()
+    if not config:
+        return jsonify({"error": "설정 파일이 없습니다"}), 404
+
+    groups = []
+    for gk, g in (config.get('product_groups') or {}).items():
+        if not isinstance(g, dict):
+            continue
+        mm = resolve_min_margin_krw(g)
+        prods = g.get('products') or {}
+        live = [pk for pk, pv in prods.items() if isinstance(pv, dict) and pv.get('vendor_item_id')]
+        groups.append({
+            "group_key": gk,
+            "name": g.get('name', gk),
+            "enabled": bool(g.get('enabled', True)),
+            "auto_mode": bool(g.get('auto_mode', False)),
+            "product_count": len(live),
+            "min_margin_krw": mm["value"],
+            "is_default": mm["is_default"],
+            "reason": mm["reason"],
+            # 가격 루프가 실제로 도는 그룹인데 기본값으로 돌고 있으면 = 사람이 봐야 할 항목
+            "needs_attention": bool(mm["is_default"] and g.get('enabled', True) and len(live) > 0),
+            # enabled + auto ON 인데 상품이 0개 = 방치 그룹(가격 루프 자체가 안 돔)
+            "idle_group": bool(g.get('enabled', True) and g.get('auto_mode', False) and len(live) == 0),
+        })
+
+    return jsonify({
+        "default_min_margin_krw": DEFAULT_MIN_MARGIN_KRW,
+        "total_groups": len(groups),
+        "using_default": sum(1 for g in groups if g["is_default"]),
+        "needs_attention": [g["group_key"] for g in groups if g["needs_attention"]],
+        "idle_groups": [g["group_key"] for g in groups if g["idle_group"]],
+        "groups": groups,
+        "checked_at": format_kst_datetime()
+    })
 
 
 @app.route('/api/version', methods=['GET'])
@@ -2928,7 +3029,24 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
         return group.get(f'pack{mult}_extra_discount', 0)
     
     sorted_products = sorted(products.items(), key=lambda x: _get_multiplier(x[0], x[1]))
-    
+
+    # ★ 병당 최소기여이익 — 그룹 레벨 값이므로 루프 밖에서 1회 확정 + 1회 로깅 ★
+    # 미설정을 '조용히 0' 으로 흘려보내던 게 이 시스템의 사각지대였다(16개 중 14개가 비어 있었는데
+    # 로그·화면 어디에도 안 떴다). 기본값이 적용되는 순간을 반드시 눈에 보이게 남긴다.
+    mm_res = resolve_min_margin_krw(group)
+    min_margin_krw = mm_res["value"]
+    min_margin_warning = None
+    if mm_res["is_default"]:
+        min_margin_warning = (
+            f"'{group_name or group_key}' 그룹은 최소기여이익(min_margin_krw)이 설정돼 있지 않아 "
+            f"코드 기본값 {min_margin_krw:,}원/병이 적용 중입니다 ({mm_res['reason']}). "
+            f"이 제품에 맞는 값을 설정하세요."
+        )
+        print(f"[APPLY][MIN-MARGIN-DEFAULT] {group_key}: min_margin_krw 미설정 → "
+              f"기본값 {min_margin_krw:,}원/병 적용 ({mm_res['reason']})")
+    else:
+        print(f"[APPLY][MIN-MARGIN] {group_key}: min_margin_krw={min_margin_krw:,}원/병 (config 명시값)")
+
     for product_key, product in sorted_products:
         if not product.get('vendor_item_id'):
             continue
@@ -2955,10 +3073,7 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             })
             continue
         # 하한 = max(min_price, be_floor + 최소마진). 이후 모든 하한 판정에 effective_floor 사용.
-        # min_margin_krw(병당 최소기여이익, 기본 0) 미설정 시 순수 be_floor(손익분기)와 동일 = 하위호환.
-        min_margin_krw = group.get('min_margin_krw')
-        if min_margin_krw is None:
-            min_margin_krw = 0
+        # min_margin_krw 는 그룹 레벨이라 루프 밖에서 이미 확정됨(미설정 → DEFAULT_MIN_MARGIN_KRW).
         effective_floor = compute_effective_floor(
             min_price, be_status["be_floor"], min_margin_krw, multiplier
         )
@@ -3059,7 +3174,8 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
         if not check_floor_guard(final_price, effective_floor):
             print(f"[APPLY][FLOOR-BLOCK] {group_key}/{product_key}(x{multiplier}): "
                   f"final={final_price} < floor={effective_floor} "
-                  f"(min={min_price}, be_floor={be_status['be_floor']}, min_margin={min_margin_krw})")
+                  f"(min={min_price}, be_floor={be_status['be_floor']}, "
+                  f"min_margin={min_margin_krw}{'/기본값' if mm_res['is_default'] else '/config'})")
             results.append({
                 "product": product.get('name', product_key),
                 "success": False,
@@ -3135,6 +3251,9 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             "results": [],
             "cancelled_coupons": cancelled_coupons,
             "blocked_coupons": blocked_coupons,
+            "min_margin_krw": min_margin_krw,
+            "min_margin_is_default": mm_res["is_default"],
+            "warning": min_margin_warning,
             "applied_at": format_kst_datetime()
         })
     
@@ -3181,6 +3300,10 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
         "results": results,
         "cancelled_coupons": cancelled_coupons,
         "blocked_coupons": blocked_coupons,
+        # 기본값으로 돌고 있다는 사실을 응답에 실어 보낸다 — UI 가 배너로 띄운다.
+        "min_margin_krw": min_margin_krw,
+        "min_margin_is_default": mm_res["is_default"],
+        "warning": min_margin_warning,
         "applied_at": format_kst_datetime()
     })
 
@@ -5416,6 +5539,22 @@ if __name__ == "__main__":
             print(f"   Check Interval: {config['settings'].get('check_interval', 4)}h")
             print(f"   Discount Hours: {config['settings'].get('discount_hours', 5)}h")
             print(f"   Auto Mode: {'ON' if config['settings'].get('auto_mode', False) else 'OFF'}")
+
+            # 병당 최소기여이익 설정 감사 — 배포/재시작마다 1회. 미설정 그룹을 이름으로 박아둔다.
+            # (기본값이 조용히 적용되는 걸 막는 게 목적. 자세한 현황은 GET /api/margin-audit)
+            print(f"   Default Min Margin: {DEFAULT_MIN_MARGIN_KRW:,} KRW/bottle")
+            _unset = []
+            for _gk, _g in (config.get('product_groups') or {}).items():
+                if not isinstance(_g, dict):
+                    continue
+                _mm = resolve_min_margin_krw(_g)
+                _live = sum(1 for _p in (_g.get('products') or {}).values()
+                            if isinstance(_p, dict) and _p.get('vendor_item_id'))
+                if _mm["is_default"] and _g.get('enabled', True) and _live > 0:
+                    _unset.append(f"{_gk}({_live})")
+            if _unset:
+                print(f"   WARNING: min_margin_krw 미설정 → 기본값 적용 중인 실노출 그룹 "
+                      f"{len(_unset)}개: {', '.join(_unset)}")
         else:
             print("   WARNING: config.json not found, using defaults")
     except Exception as e:

@@ -249,6 +249,7 @@ function renderGroupSettings() {
                     <div><label class="text-gray-400 text-sm mb-1 block">6병 추가할인 (%)</label><input type="number" value="${g.pack6_extra_discount || 0}" onchange="updateSetting('pack6_extra_discount', parseInt(this.value))" class="w-full bg-gray-700 rounded-lg px-3 py-2 text-right"></div>
                 </div>
                 <div><label class="text-gray-400 text-sm mb-1 block">💰 추정 원가 (1병)</label><input type="number" value="${g.estimated_cost || 0}" onchange="updateSetting('estimated_cost', parseInt(this.value))" class="w-full bg-gray-700 rounded-lg px-3 py-2 text-right"><p class="text-xs text-gray-500 mt-1">AI 마진 분석 전용 · 쿠폰 발행/보류와 무관</p></div>
+                ${renderMinMarginNotice(g)}
             </div>
             <div class="bg-gray-700/50 rounded-xl p-4">
                 <div class="flex justify-between items-center mb-3">
@@ -260,6 +261,24 @@ function renderGroupSettings() {
             </div>
         </div>
     `;
+}
+
+// 병당 최소기여이익(min_margin_krw) 상태 표시 (2026-08-20)
+// 이 값은 지금까지 UI 에 어디에도 없었다 — 16개 그룹 중 14개가 미설정이었는데 아무도 몰랐다.
+// 서버가 파생 필드(_min_margin_krw_*)로 실효값과 출처를 내려주면 여기서 드러낸다.
+function renderMinMarginNotice(g) {
+    const eff = g._min_margin_krw_effective;
+    if (eff == null) return '';   // 구버전 서버 응답 호환 (0 은 유효값이므로 == null 로만 판정)
+    const isDefault = !!g._min_margin_krw_is_default;
+    if (!isDefault) {
+        return `<div class="bg-gray-700/40 rounded-lg px-3 py-2">
+            <p class="text-xs text-gray-400">🛡️ 병당 최소기여이익 <span class="text-gray-200 font-bold">${fmt(eff)}원</span> <span class="text-gray-500">(설정값)</span></p>
+        </div>`;
+    }
+    return `<div class="bg-yellow-900/20 border border-yellow-500/30 rounded-lg px-3 py-2">
+        <p class="text-xs text-yellow-300"><span>⚠️</span> 병당 최소기여이익 <b>미설정</b> → 코드 기본값 <b>${fmt(eff)}원</b> 적용 중</p>
+        <p class="text-xs text-yellow-300/60 mt-1">손익분기 위에 얹는 마진 여유값입니다. 이 제품에 맞는 값을 설정하세요.</p>
+    </div>`;
 }
 
 function renderCompetitors(comps) {
@@ -732,7 +751,11 @@ async function applyAllPrices() {
     
     if (res.error) {
         log('ERROR: ' + res.error);
-        resultContent.innerHTML = `<p class="text-red-400">❌ ERROR: ${res.error}</p>`;
+        // 실패 응답에도 min_margin 경고는 실려 온다 — 에러로 덮어 가리지 않는다.
+        const warnHtml = res.warning
+            ? `<div class="bg-yellow-900/20 border border-yellow-500/30 rounded-lg p-3 mt-3"><span>⚠️</span> <span class="text-sm text-yellow-300/90">${res.warning}</span></div>` : '';
+        if (res.warning) log('⚠️ ' + res.warning);
+        resultContent.innerHTML = `<p class="text-red-400">❌ ERROR: ${res.error}</p>` + warnHtml;
         return;
     }
     
@@ -745,7 +768,14 @@ async function applyAllPrices() {
     const time = new Date().toLocaleString('ko-KR');
     
     html += `<p class="text-gray-400 mb-2">Time: ${time}</p>`;
-    
+
+    // 서버가 "min_margin_krw 미설정 → 기본값 적용 중" 을 warning 으로 내려준다.
+    // 결과 패널 최상단에 띄운다(스크롤 없이 보이는 위치). 사일런트로 두면 이 가드의 의미가 없다.
+    if (res.warning) {
+        html += `<div class="bg-yellow-900/20 border border-yellow-500/30 rounded-lg p-3 mb-3"><span>⚠️</span> <span class="text-sm text-yellow-300/90">${res.warning}</span></div>`;
+        log('⚠️ ' + res.warning);
+    }
+
     if (res.cancelled_coupons && res.cancelled_coupons.length > 0) {
         html += `<p class="text-orange-400 mb-2">🗑️ Cancelled: ${res.cancelled_coupons.length} old coupons</p>`;
     }

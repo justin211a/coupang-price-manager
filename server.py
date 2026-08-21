@@ -317,6 +317,326 @@ def get_competitor_pack_price(group, multiplier):
     return int(price), ""
 
 
+# ==================== 경쟁 추종 배제 (2026-08-21, 대표 판정) ====================
+# 배경(실측 2026-08-21): 병수별 경쟁가를 처음 실측하자, 일부 경쟁사가 우리 원가바닥(be_floor)
+#   보다 싸게 팔고 있는 게 드러났다. 엔자이메디카 베르베린 2병 44,640 vs 우리 be_floor 53,600.
+#   지금 코드는 그 경쟁가로 목표가를 계산하고 → effective_floor 에 막혀 → 조용히 바닥선으로
+#   발행한다. 결과 가격은 같지만, "이 옵션은 애초에 경쟁 추종이 불가능하다"는 사실을 아무도 모른다.
+# 대표 판정:
+#   1) 배제 기준은 be_floor(우리 원가) 하나다. be_floor+마진 이 아니다 — 기준이 우리 원가라
+#      임의성이 없다는 게 채택 이유다. 경쟁가 < be_floor 면 그 경쟁사·그 병수를 산정에서 뺀다.
+#   2) 배제해도 발행은 멈추지 않는다. 쿠폰은 4시간 만료라 멈추는 순간 판매가가 정가로 튄다
+#      (매출 사고). 종전과 같이 바닥선(effective_floor)으로 발행한다.
+#   3) 대표에게 알린다. 조용히 넘어가는 것이 이 사고의 본질이었다.
+# be_floor 가 없는 옵션은 판정하지 않는다 — 없는 걸 0 으로 보고 전부 배제하면 안 된다(None 가드 룰).
+
+# ★ 채널 하드코딩 ★ 이 알림에는 원가 절대수치가 실린다(직원 채널 금지, 대표 전용).
+# 환경변수로 못 바꾸게 상수로 박는다 — 오설정 한 줄로 원가가 직원 채널에 새는 경로를 없앤다.
+ARCHON_SLACK_CHANNEL = 'C0BFXEJTZ25'          # #아콘-알림 (대표 ↔ Claude 브리핑)
+ARCHON_SLACK_API = 'https://slack.com/api/chat.postMessage'
+# 상태파일은 config.json 과 다른 오브젝트다. ★ config 에 쓰면 24초 뒤 되돌림 경합(2026-07-30 사고)
+COMP_EXCL_STATE_PATH = 'alert_state/comp_exclusion.json'
+COMP_EXCL_ALERT_HOUR_FROM = 9                 # 이 창 밖이면 보내지 않고 '미발송' 으로 남긴다(다음 사이클 재시도)
+COMP_EXCL_ALERT_HOUR_TO = 22
+
+# 하루 1회 dedupe 의 메모리 캐시. 인스턴스가 여러 개일 수 있으므로 정본은 GCS 상태파일.
+_comp_excl_alert_mem = {"date": None, "keys": set()}
+
+
+def product_multiplier(product_key, product):
+    """product key/값에서 병수(multiplier) 추출. 명시값 우선, 없으면 key 의 숫자."""
+    if isinstance(product, dict) and product.get('multiplier') is not None:
+        try:
+            return int(product['multiplier'])
+        except (TypeError, ValueError):
+            pass
+    m = re.search(r'(\d+)', product_key or '')
+    return int(m.group(1)) if m else 1
+
+
+def select_competitor_pack_price(group, multiplier, be_floor):
+    """추종에 쓸 경쟁사 '그 병수' 실측가를 고른다 + 원가 미만 경쟁사 배제 판정.
+
+    등록된 경쟁사 전원(UI 상 최대 3)을 훑어 be_floor 미만인 곳을 빼고, 남은 곳 중 최저가를 쓴다.
+    각 경쟁사의 실측가·신선도 판정은 get_competitor_pack_price 를 그대로 재사용한다
+    (그 함수는 손대지 않는다 — 단일 경쟁사 dict 를 감싸 호출해 판정 기준을 100% 일치시킨다).
+
+    be_floor=None → 판정하지 않고 종전 동작(대표 경쟁사=comps[0])을 그대로 반환한다.
+
+    returns {
+      "price": int|None,     # 쓸 경쟁가. None = 실측 없음(폴백) 또는 전부 배제(추종 불가)
+      "reason": str,         # price=None 사유
+      "name": str,           # 채택된 경쟁사명
+      "excluded": [{"name","price","be_floor","diff"}],
+      "all_excluded": bool,  # 실측은 있었으나 전부 원가바닥 미만 → 추종 불가
+      "judged": bool,        # 배제 판정을 실제로 수행했는가(be_floor 유무)
+    }"""
+    empty = {"price": None, "reason": "", "name": "", "excluded": [],
+             "all_excluded": False, "judged": False}
+
+    # be_floor 없음 → 판정 금지. 종전 경로 그대로.
+    if be_floor is None:
+        price, reason = get_competitor_pack_price(group, multiplier)
+        out = dict(empty)
+        out["price"] = price
+        out["reason"] = reason
+        comps = (group or {}).get('competitors') or []
+        out["name"] = comps[0].get('name', '') if comps and isinstance(comps[0], dict) else ''
+        return out
+
+    comps = (group or {}).get('competitors') or []
+    cands, reasons = [], []
+    for comp in comps:
+        if not isinstance(comp, dict):
+            continue
+        price, reason = get_competitor_pack_price({"competitors": [comp]}, multiplier)
+        cname = comp.get('name') or '경쟁사'
+        if price is None:
+            reasons.append(f"{cname}: {reason}")
+            continue
+        cands.append({"name": cname, "price": int(price),
+                      "collected_at": ((comp.get('pack_prices') or {}).get(str(multiplier)) or {}).get('collected_at')})
+
+    if not cands:
+        out = dict(empty)
+        out["judged"] = True
+        out["reason"] = "; ".join(reasons) if reasons else "경쟁사 미등록"
+        return out
+
+    be = int(be_floor)
+    kept, excluded = [], []
+    for c in cands:
+        if c["price"] < be:
+            excluded.append({"name": c["name"], "price": c["price"], "be_floor": be,
+                             "diff": c["price"] - be, "collected_at": c.get("collected_at")})
+        else:
+            kept.append(c)
+
+    if not kept:
+        return {"price": None, "name": "",
+                "reason": f"경쟁사 {len(excluded)}곳 전부 원가바닥({be:,}원) 미만 → 추종 불가",
+                "excluded": excluded, "all_excluded": True, "judged": True}
+
+    best = min(kept, key=lambda c: c["price"])
+    return {"price": best["price"], "name": best["name"], "reason": "",
+            "excluded": excluded, "all_excluded": False, "judged": True}
+
+
+def scan_competitor_exclusions(group_key, group):
+    """읽기 전용 스캔 — 이 그룹에서 '경쟁사가 우리 원가 아래' 라 추종 불가한 옵션 목록.
+
+    왜 별도로 있나: 발행 루프(_apply_group_prices_core)는 auto_mode ON 그룹만 4시간 사이클을 탄다.
+    실측 당일(2026-08-21) 유일하게 걸린 프라임_베르베린이 바로 auto_mode OFF 였다 —
+    발행 루프에만 알림을 달면 정작 사고가 난 그룹은 영원히 조용하다. auto-check 가 enabled 그룹
+    전체를 이걸로 훑는다. 아무 값도 바꾸지 않는다(config·GCS·쿠팡 API 접근 없음)."""
+    out = []
+    if not isinstance(group, dict):
+        return out
+    if group.get('price_direction', 'lower') != 'lower':
+        return out
+    # 낡은 경쟁가로는 판정하지 않는다(FREEZE 와 같은 기준). 여기서 걸러야 stale 값으로 대표를 깨우지 않는다.
+    if not get_competitor_freshness(group)["ok"]:
+        return out
+
+    min_margin_krw = resolve_min_margin_krw(group)["value"]
+    products = group.get('products') or {}
+    for product_key, product in products.items():
+        if not isinstance(product, dict) or not product.get('vendor_item_id'):
+            continue
+        multiplier = product_multiplier(product_key, product)
+        be_status = get_be_floor_status(group, product_key, multiplier)
+        if not be_status["ok"]:
+            continue   # be_floor 없음/stale → 판정하지 않는다(None 가드)
+        sel = select_competitor_pack_price(group, multiplier, be_status["be_floor"])
+        if not sel["all_excluded"]:
+            continue
+        effective_floor = compute_effective_floor(
+            product.get('min_price') or 0, be_status["be_floor"], min_margin_krw, multiplier)
+        worst = min(sel["excluded"], key=lambda e: e["price"])
+        out.append({
+            "product_key": product_key,
+            "product_name": product.get('name', product_key),
+            "multiplier": multiplier,
+            "competitor_name": worst["name"],
+            "competitor_price": worst["price"],
+            "be_floor": be_status["be_floor"],
+            "effective_floor": effective_floor,
+            "diff": worst["price"] - be_status["be_floor"],
+            "collected_at": worst.get("collected_at"),
+        })
+    out.sort(key=lambda r: r["multiplier"])
+    return out
+
+
+def _account_label(group):
+    """그룹의 쿠팡 계정 표기. account 미지정 = 기본 계정(NOVA)."""
+    acct = (group or {}).get('account')
+    if not acct:
+        return 'NOVA'
+    return str(acct).upper()
+
+
+def build_competitor_exclusion_message(group, items):
+    """대표용 알림 본문. '무엇을 판단해야 하는지'가 먼저 보이게 쓴다.
+    ★ 원가 절대수치가 들어간다 — #아콘-알림(대표 전용) 외 어디에도 쓰지 않는다."""
+    if not items:
+        return ""
+    gname = (group or {}).get('name') or ''
+    comp_names = []
+    for it in items:
+        n = it.get('competitor_name')
+        if n and n not in comp_names:
+            comp_names.append(n)
+
+    w_comp = max(len(f"{it['competitor_price']:,}") for it in items)
+    w_floor = max(len(f"{it['be_floor']:,}") for it in items)
+    rows = []
+    for it in items:
+        rows.append(
+            f"  {it['multiplier']}병  경쟁 {it['competitor_price']:>{w_comp},}  <  "
+            f"우리 원가바닥 {it['be_floor']:>{w_floor},}   ({it['diff']:+,})"
+        )
+
+    collected = next((it.get('collected_at') for it in items if it.get('collected_at')), None)
+    # auto_mode 가 꺼진 그룹에 "발행 중"이라고 쓰면 거짓말이다 — 자동 사이클이 그 그룹을
+    # 아예 안 탄다. 대표가 문구를 보고 현재 상태를 오판하면 알림이 없느니만 못하다.
+    if (group or {}).get('auto_mode'):
+        status = "→ 해당 옵션은 바닥선으로 발행됩니다(손해는 안 봅니다). 가격으로는 못 이깁니다."
+    else:
+        status = ("→ 이 그룹은 자동모드가 꺼져 있어 지금 쿠폰이 자동 갱신되지 않습니다. "
+                  "수동 발행 시 바닥선으로 나갑니다(손해는 안 봅니다). 가격으로는 못 이깁니다.")
+    lines = [
+        "🔻 경쟁 추종 불가 — 경쟁사가 우리 원가 아래로 팝니다",
+        f"{gname}({_account_label(group)})  ·  경쟁사: {', '.join(comp_names) if comp_names else '-'}",
+        "```",
+        "\n".join(rows),
+        "```",
+        status,
+        "   판단 필요: 그대로 둘지 / 해당 옵션 판매 중단할지 / 구성을 바꿀지.",
+    ]
+    if collected:
+        lines.append(f"   (경쟁가 실측 {collected} · 판정 {format_kst_datetime()})")
+    return "\n".join(lines)
+
+
+def _comp_excl_alert_key(group_key, items):
+    """dedupe 키 = 그룹 × 배제된 옵션 조합. 조합이 바뀌면(옵션 추가/해소) 새 알림이 나간다."""
+    packs = ",".join(str(m) for m in sorted({it["multiplier"] for it in items}))
+    return f"{group_key}|{packs}"
+
+
+def _comp_excl_state_load(today):
+    """dedupe 상태 로드(메모리 → GCS 순 병합). 날짜가 바뀌면 리셋한다.
+    GCS 실패는 비차단 — 최악의 경우 알림이 한 번 더 갈 뿐, 판정·발행에는 영향 없다."""
+    global _comp_excl_alert_mem
+    if _comp_excl_alert_mem.get("date") != today:
+        _comp_excl_alert_mem = {"date": today, "keys": set()}
+    keys = set(_comp_excl_alert_mem["keys"])
+    try:
+        if HAS_GCS:
+            st = load_from_gcs(COMP_EXCL_STATE_PATH)
+            if isinstance(st, dict) and st.get("date") == today:
+                for k in (st.get("keys") or []):
+                    keys.add(k)
+    except Exception as e:
+        print(f"[COMP-EXCL][STATE] GCS 상태 로드 실패(비차단): {e}")
+    _comp_excl_alert_mem["keys"] = keys
+    return keys
+
+
+def _comp_excl_state_mark(today, key, persist=True):
+    """발송 성공분만 기록한다. 실패(토큰 없음 등)를 기록하면 그날 내내 조용해진다."""
+    global _comp_excl_alert_mem
+    if _comp_excl_alert_mem.get("date") != today:
+        _comp_excl_alert_mem = {"date": today, "keys": set()}
+    _comp_excl_alert_mem["keys"].add(key)
+    if not persist:
+        return
+    try:
+        if HAS_GCS:
+            save_to_gcs({"date": today, "keys": sorted(_comp_excl_alert_mem["keys"]),
+                         "updated_at": format_kst_datetime()}, COMP_EXCL_STATE_PATH)
+    except Exception as e:
+        print(f"[COMP-EXCL][STATE] GCS 상태 저장 실패(비차단): {e}")
+
+
+def _post_archon_slack(text):
+    """#아콘-알림에 봇 토큰(chat.postMessage)으로 전송. 웹훅 아님.
+    returns (ok: bool, detail: str)"""
+    # 사내 관행상 봇 토큰은 머신별로 ARCHON_TOKEN 또는 SLACK_BOT_TOKEN 으로 있다(둘 다 같은 봇).
+    # ARCHON_TOKEN 우선 — 대표 지정값. 어느 쪽을 썼는지는 로그에 남긴다.
+    token = (os.environ.get('ARCHON_TOKEN') or '').strip()
+    src = 'ARCHON_TOKEN'
+    if not token:
+        token = (os.environ.get('SLACK_BOT_TOKEN') or '').strip()
+        src = 'SLACK_BOT_TOKEN'
+    if not token:
+        return False, "ARCHON_TOKEN/SLACK_BOT_TOKEN 둘 다 없음"
+    try:
+        data = json.dumps({"channel": ARCHON_SLACK_CHANNEL, "text": text},
+                          ensure_ascii=False).encode('utf-8')
+        req = urllib.request.Request(
+            ARCHON_SLACK_API, data=data,
+            headers={"Content-Type": "application/json; charset=utf-8",
+                     "Authorization": f"Bearer {token}"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = json.loads(resp.read().decode('utf-8'))
+        if body.get('ok'):
+            return True, f"ok ({src})"
+        # not_in_channel = 봇이 #아콘-알림에 초대되지 않음. 토큰 문제와 구분되게 그대로 노출한다.
+        return False, f"slack error: {body.get('error')} ({src})"
+    except Exception as e:
+        return False, f"exception: {e}"
+
+
+def notify_competitor_exclusion(group_key, group, items):
+    """'경쟁 추종 불가' 를 대표에게 보고한다. 하루 1회(그룹×옵션조합).
+
+    이 루프는 4시간마다 돈다 — 같은 내용을 하루 6번 보내면 알림이 소음이 되고, 소음이 되면
+    진짜 사고가 묻힌다(2026-04-29 인플루언서 11건 동시발송 교훈). 그래서 dedupe 는 선택이 아니다.
+    발송 실패는 기록하지 않는다 → 토큰이 주입되면 다음 사이클에 바로 나간다."""
+    if not items:
+        return False
+    now = get_kst_now()
+    today = now.strftime('%Y-%m-%d')
+    key = _comp_excl_alert_key(group_key, items)
+
+    if key in _comp_excl_state_load(today):
+        print(f"[COMP-EXCL][ALERT] {group_key}: 오늘 이미 발송됨 → 스킵 (key={key})")
+        return False
+
+    text = build_competitor_exclusion_message(group, items)
+
+    dryrun = (os.environ.get('ARCHON_DRYRUN') or '').strip().lower() in ('1', 'true', 'yes')
+    if dryrun:
+        print(f"[COMP-EXCL][ALERT][DRYRUN] 발송 안 함. 채널={ARCHON_SLACK_CHANNEL} key={key}\n{text}")
+        _comp_excl_state_mark(today, key, persist=False)   # DRYRUN 은 GCS 에 쓰지 않는다
+        return True
+
+    # 대표 알림이라 하루 1건뿐이지만, 새벽에 깨우지는 않는다. 창 밖이면 '미기록' 으로 두고
+    # 다음 사이클(주간)에 그대로 나간다 — 조건은 구조적이라 하루 종일 유지된다.
+    if not (COMP_EXCL_ALERT_HOUR_FROM <= now.hour < COMP_EXCL_ALERT_HOUR_TO):
+        print(f"[COMP-EXCL][ALERT] {group_key}: 야간({now.hour}시) → 발송 보류, "
+              f"다음 사이클 재시도 (key={key})")
+        return False
+
+    ok, detail = _post_archon_slack(text)
+    if ok:
+        _comp_excl_state_mark(today, key)
+        print(f"[COMP-EXCL][ALERT] {group_key}: #아콘-알림 발송 완료 (key={key})")
+        return True
+
+    # ★ 조용히 skip 하지 않는다 ★ 환경변수 미주입은 배포 실수라 눈에 띄어야 한다.
+    print("=" * 78)
+    print(f"[COMP-EXCL][ALERT] 🔴🔴🔴 대표 알림 발송 실패 ({detail}) — {group_key}")
+    print("[COMP-EXCL][ALERT] 🔴 Cloud Run 환경변수 ARCHON_TOKEN(봇 토큰, chat.postMessage) 주입 필요. "
+          f"봇이 채널 {ARCHON_SLACK_CHANNEL} 에 초대돼 있어야 합니다.")
+    print("[COMP-EXCL][ALERT] 🔴 아래 내용이 대표에게 전달되지 못했습니다:")
+    print(text)
+    print("=" * 78)
+    return False
+
+
 def drop_guard_anchor(max_price, current_price):
     """급락 판정의 기준가. 상한가와 직전 발행가 중 '낮은 쪽'.
 
@@ -3404,6 +3724,9 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
     else:
         print(f"[APPLY][MIN-MARGIN] {group_key}: min_margin_krw={min_margin_krw:,}원/병 (config 명시값)")
 
+    # 경쟁사가 우리 원가 아래라 추종이 불가능한 옵션들 — 루프 종료 후 대표에게 1건으로 묶어 보고
+    comp_excluded_options = []
+
     for product_key, product in sorted_products:
         if not product.get('vendor_item_id'):
             continue
@@ -3468,6 +3791,7 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
         
         # 목표 가격 계산
         pack_price, pack_reason, pack_fallback = None, "", False
+        pack_follow_blocked = False   # 경쟁사가 우리 원가 아래 → 추종 불가(바닥선 발행)
         if price_frozen:
             # 낡은 경쟁가 → 재계산 금지. 직전에 발행했던 가격을 그대로 쓴다.
             frozen_price = product.get('current_price')
@@ -3487,8 +3811,30 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             # 없으면 종전 그대로 (1병가 - gap) × 병수 로 환산하고 fallback 임을 로그에 남긴다.
             # 임의의 공격적 환산(최저 1정당가 적용 등)은 하지 않는다 — 승인 없이 가격을 더 내리지 않는다.
             if price_direction == 'lower':
-                pack_price, pack_reason = get_competitor_pack_price(group, multiplier)
-                if pack_price is not None:
+                # ★★★ 경쟁 추종 배제 (2026-08-21, 대표 판정) ★★★
+                # 경쟁사의 그 병수 가격이 우리 원가바닥(be_floor) 미만이면 그 경쟁사를 산정에서 뺀다.
+                # 전부 빠지면 '추종 불가' — 발행은 멈추지 않고 바닥선으로 낸다(멈추면 정가로 튄다).
+                pack_sel = select_competitor_pack_price(group, multiplier, be_status["be_floor"])
+                pack_price, pack_reason = pack_sel["price"], pack_sel["reason"]
+                for _ex in pack_sel["excluded"]:
+                    print(f"[APPLY][COMP-EXCL] {group_key} {product_key}: "
+                          f"경쟁 {_ex['price']:,} < 원가바닥 {_ex['be_floor']:,} → 추종 배제, "
+                          f"바닥선 {effective_floor:,} 발행 ({_ex['name']})")
+                if pack_sel["all_excluded"]:
+                    pack_follow_blocked = True
+                    comp_excluded_options.append({
+                        "product_key": product_key,
+                        "product_name": product.get('name', product_key),
+                        "multiplier": multiplier,
+                        "competitor_name": min(pack_sel["excluded"], key=lambda e: e["price"])["name"],
+                        "competitor_price": min(e["price"] for e in pack_sel["excluded"]),
+                        "be_floor": be_status["be_floor"],
+                        "effective_floor": effective_floor,
+                        "diff": min(e["price"] for e in pack_sel["excluded"]) - be_status["be_floor"],
+                        "collected_at": min(pack_sel["excluded"], key=lambda e: e["price"]).get("collected_at"),
+                    })
+                    base_price = effective_floor
+                elif pack_price is not None:
                     base_price = pack_price - price_gap
                 else:
                     pack_fallback = True
@@ -3497,13 +3843,22 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                 # 'higher' 방향은 기존 동작 유지(현재 전 그룹이 'lower' 라 실사용 경로 아님).
                 base_price = (competitor_price + price_gap) * multiplier
 
-            if extra_discount > 0:
+            if pack_follow_blocked:
+                # 추종 불가 — 추가 할인율을 얹지 않는다. 어차피 아래 max(effective_floor, ...) 가
+                # 바닥선으로 되돌리지만, '왜 이 값인지' 를 계산에 드러내 둔다.
+                target_price = effective_floor
+            elif extra_discount > 0:
                 target_price = round(base_price * (1 - extra_discount / 100) / 10) * 10
             else:
                 target_price = round(base_price / 10) * 10
 
             if price_direction == 'lower':
-                if pack_price is not None:
+                if pack_follow_blocked:
+                    # 경쟁사가 2곳 이상일 때만 요약 한 줄 — 1곳이면 위 [COMP-EXCL] 줄과 중복이다.
+                    if len(pack_sel["excluded"]) > 1:
+                        print(f"[APPLY][COMP-EXCL] {product_key}: 추종 가능한 경쟁사 없음 "
+                              f"→ 바닥선 {target_price:,} 발행 ({pack_reason})")
+                elif pack_price is not None:
                     print(f"[APPLY][COMP] {product_key}: 경쟁사 {multiplier}병 실측 {pack_price:,} "
                           f"→ 목표 {target_price:,}")
                 else:
@@ -3613,7 +3968,14 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             })
     
     save_config(config, preserve_policy=True)  # 기계 경로 — 사람이 정한 정책값 되돌리기 금지
-    
+
+    # ★ 경쟁 추종 불가 → 대표 보고 (하루 1회, #아콘-알림 전용). 알림 실패가 발행 결과를 깨면 안 된다.
+    if comp_excluded_options:
+        try:
+            notify_competitor_exclusion(group_key, group, comp_excluded_options)
+        except Exception as e:
+            print(f"[COMP-EXCL][ALERT] 알림 처리 중 예외(비차단): {e}")
+
     # 상품이 하나도 처리되지 않은 경우 → 명확한 실패
     if not results:
         error_msg = f"처리된 상품이 없습니다. vendor_item_id 설정을 확인하세요."
@@ -5198,6 +5560,19 @@ def _do_auto_check_all():
                     change_pct = round((new_price - old_price) / old_price * 100, 1)
                     group_result['price_change_detail'] = f"{r.get('competitor_name','')}: {old_price:,}→{new_price:,}원 ({change_pct:+.1f}%)"
         
+        # 1.5단계: 경쟁 추종 불가 스캔 (2026-08-21)
+        # auto_mode OFF 그룹은 아래 발행 루프를 타지 않는다 — 실측 당일 유일하게 걸린 그룹이
+        # 바로 OFF 였다. 발행 여부와 무관하게 '경쟁사가 우리 원가 아래' 사실은 대표에게 간다.
+        # 읽기 전용 스캔이라 config 를 건드리지 않고, 예외가 사이클을 깨지 않게 감싼다.
+        try:
+            _excl = scan_competitor_exclusions(group_key, group)
+            if _excl:
+                group_result['competitor_excluded'] = [
+                    {"pack": e["multiplier"], "competitor_price": e["competitor_price"]} for e in _excl]
+                notify_competitor_exclusion(group_key, group, _excl)
+        except Exception as e:
+            print(f"[COMP-EXCL][SCAN] {group_key}: 스캔 예외(비차단): {e}")
+
         # 2단계: auto_mode ON이면 쿠폰 재발행
         if group.get('auto_mode'):
             try:

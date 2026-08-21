@@ -235,6 +235,27 @@ EXTRA_DISCOUNT_MAX_PCT = 30         # 추가 할인율 상한(%)
 PRICE_GAP_MAX = 10000               # 경쟁가 대비 갭 상한(원)
 COMPETITOR_JUMP_RATIO = 0.5         # 경쟁가 입력이 직전값 대비 ±50% 밖이면 거부
 
+# ==================== 경쟁가 소스 (2026-08-20: 유료 API → clo-b BQ 수집) ====================
+# 배경: Scrape.do(IsActive=false)·ScraperAPI(1000/1000) 크레딧이 둘 다 소진돼 2026-08-13 20:00
+#   이후 경쟁가가 갱신되지 않았고, 신선도 가드가 전 그룹을 [APPLY][FREEZE] 로 묶었다.
+#   clo-b 의 auto-collector 가 이미 실제 브라우저로 같은 PDP 를 매일 긁어
+#   novatra-test.warehouse.competitor_price_daily 에 적재하고 있다(비용 0).
+# 바꾸는 것은 "경쟁가를 어디서 가져오는가" 하나뿐이다 — 신선도 가드·FREEZE·price_gap·
+#   compute_effective_floor·급락 가드·쿠폰 발행 로직은 손대지 않는다.
+# ★★ last_checked 는 반드시 BQ 의 collected_at 이다. now() 로 채우면 수집이 멈춰도 항상
+#    신선해 보여, 2026-08-10 사고(경쟁가 28일 고착인데 자동 발행 계속)가 그대로 재발한다. ★★
+COMPETITOR_SOURCE = os.environ.get('COMPETITOR_SOURCE', 'bq').strip().lower()   # 'bq' | 'api'
+COMPETITOR_BQ_TABLE = os.environ.get(
+    'COMPETITOR_BQ_TABLE', 'novatra-test.warehouse.competitor_price_daily')
+COMPETITOR_BQ_LOOKBACK_DAYS = int(os.environ.get('COMPETITOR_BQ_LOOKBACK_DAYS', '7'))
+COMPETITOR_BQ_CACHE_SEC = int(os.environ.get('COMPETITOR_BQ_CACHE_SEC', '600'))
+
+# 병수별 실측가 위생검사(2026-08-20): 병당 단가가 대표 옵션 병당 단가의 이 배수 밖이면
+# 옵션명 오파싱으로 보고 버린다(→ 1병×N 환산 폴백). 오파싱 한 건이 목표가 전체를 무너뜨리는
+# 경로를 막는 게 목적이다. 정상적인 다병 할인(보통 -5~-20%)은 이 대역 안에 들어온다.
+PACK_UNIT_BAND_LO = 0.40
+PACK_UNIT_BAND_HI = 1.60
+
 
 def get_competitor_freshness(group):
     """그룹 대표 경쟁가의 신선도 판정 — be_floor 게이트와 같은 무결성 패턴.
@@ -260,6 +281,40 @@ def get_competitor_freshness(group):
                 "reason": (f"경쟁가 stale ({age_h:.0f}h > {COMPETITOR_MAX_AGE_HOURS}h, "
                            f"마지막 확인 {c0.get('last_checked')}) — 크롤 점검 필요")}
     return {"ok": True, "price": int(price), "reason": ""}
+
+
+def get_competitor_pack_price(group, multiplier):
+    """경쟁사의 '같은 병수' 실측가. 없거나 낡았으면 (None, 사유) → 호출측이 1병×N 환산 폴백.
+
+    왜 필요한가(2026-08-20, 대표 지시): 지금까지 우리 N병 목표가는 '경쟁사 1병가 × N' 이었다.
+    경쟁사도 다병 묶음에 할인을 걸기 때문에 이 환산은 병수가 커질수록 우리를 더 비싸게 만든다
+    — "경쟁사보다 N원 싸게" 정책이 다병에서 반대로 작동하고 있었다는 뜻이다.
+    (실측 2026-08-20 BQ: 로킷아메리카 NMN pid 7830558357 기본옵션 193,440 vs 대표(1병) 60,740)
+
+    pack_prices 는 crawl_competitor_prices_bq 가 수집 성공 시 통째로 교체해 심는다.
+    신선도는 대표 옵션과 같은 런에서 나오지만, 여기서도 독립적으로 age 를 확인한다
+    (옛 맵이 남아 조용히 쓰이는 경로를 막는다). None 가드 명시(글로벌 룰)."""
+    comps = group.get('competitors') or []
+    if not comps or not isinstance(comps[0], dict):
+        return None, "경쟁사 미등록"
+    if multiplier is None:
+        return None, "병수 미상"
+    pmap = comps[0].get('pack_prices') or {}
+    if not isinstance(pmap, dict):
+        return None, "병수별 가격 맵 형식 오류"
+    ent = pmap.get(str(multiplier))
+    if not isinstance(ent, dict):
+        return None, f"경쟁사 {multiplier}병 옵션 없음"
+    price = ent.get('price')
+    if price is None or price <= 0:
+        return None, f"경쟁사 {multiplier}병 가격 없음"
+    ts = _parse_iso_ts(ent.get('collected_at'))
+    if ts is None:
+        return None, f"경쟁사 {multiplier}병 수집시각 없음/파싱불가"
+    age_h = (get_kst_now() - ts).total_seconds() / 3600.0
+    if age_h > COMPETITOR_MAX_AGE_HOURS:
+        return None, f"경쟁사 {multiplier}병 stale ({age_h:.0f}h > {COMPETITOR_MAX_AGE_HOURS}h)"
+    return int(price), ""
 
 
 def drop_guard_anchor(max_price, current_price):
@@ -1604,12 +1659,15 @@ def crawl_coupang_price(url, use_premium=False):
         return {"success": False, "error": f"크롤링 오류: {str(e)}", "url": url}
 
 
-def crawl_competitor_prices(product_group, silent_jandi=False):
-    """제품 그룹의 모든 경쟁사 가격 크롤링 (재시도 포함)
-    
+def crawl_competitor_prices_api(product_group, silent_jandi=False):
+    """[구 경로 — 유료 프록시] 제품 그룹의 모든 경쟁사 가격 크롤링 (재시도 포함)
+
+    2026-08-20 부로 기본 경로가 아니다. COMPETITOR_SOURCE=api 로 되돌릴 때만 쓴다.
+    크레딧이 다시 충전되면 즉시 복귀 가능하도록 삭제하지 않고 남겨둔다.
+
     Args:
         product_group: 제품 그룹 설정 dict
-        
+
     Returns:
         list: 각 경쟁사의 크롤링 결과
     """
@@ -1670,6 +1728,305 @@ def crawl_competitor_prices(product_group, silent_jandi=False):
         time_module.sleep(1)
     
     return results
+
+
+# ==================== 경쟁가 = BQ(clo-b 브라우저 수집) 읽기 ====================
+
+_competitor_bq_cache = {"at": 0.0, "snap": None}
+
+
+def _parse_competitor_url(url):
+    """경쟁사 URL → (product_id, vendor_item_id). 없으면 ''."""
+    if not url or not isinstance(url, str):
+        return '', ''
+    m = re.search(r'/vp/products/(\d+)', url)
+    pid = m.group(1) if m else ''
+    m2 = re.search(r'[?&]vendorItemId=(\d+)', url)
+    vid = m2.group(1) if m2 else ''
+    return pid, vid
+
+
+def _pack_from_raw_note(raw_note):
+    """collect.js 가 raw_note 에 심은 'pack=N' 파싱. 없으면 None.
+
+    BQ 스키마에 pack_count 컬럼을 만들지 않고 raw_note 에 담는 이유: 스키마 변경(ALTER)은
+    적재기·소비자 양쪽 배포가 맞물려야 해서, 컬럼이 생기기 전 배포가 들어가면 insert 가 통째로
+    실패한다. raw_note 는 이미 있는 컬럼이라 어느 쪽이 먼저 배포돼도 깨지지 않는다."""
+    if not raw_note:
+        return None
+    m = re.search(r'pack=(\d+)', str(raw_note))
+    if not m:
+        return None
+    try:
+        n = int(m.group(1))
+    except (TypeError, ValueError):
+        return None
+    if n < 1 or n > 24:
+        return None
+    return n
+
+
+def _competitor_bq_snapshot(force=False):
+    """(product_id, vendor_item_id) 별 최신 1행 스냅샷. 사이클당 1회만 BQ 를 친다.
+
+    returns {"exact": {(pid,vid): row}, "by_pid": {pid: [row,...]}} 또는 실패 시 None.
+    row = {product_id, vendor_item_id, final_price, collected_at(datetime), collected_at_str,
+           pack, option_name, product_name}"""
+    now_s = time_module.time()
+    cached = _competitor_bq_cache.get("snap")
+    if (not force and cached is not None
+            and (now_s - (_competitor_bq_cache.get("at") or 0)) < COMPETITOR_BQ_CACHE_SEC):
+        return cached
+
+    if not HAS_BIGQUERY:
+        print("[COMP-BQ] google-cloud-bigquery 미설치 — 스냅샷 없음")
+        return None
+    client = get_bigquery_client()
+    if client is None:
+        print("[COMP-BQ] BigQuery 클라이언트 생성 실패 — 스냅샷 없음")
+        return None
+
+    sql = f"""
+    SELECT product_id, vendor_item_id, final_price, collected_at, raw_note, product_name
+    FROM (
+      SELECT product_id,
+             IFNULL(vendor_item_id, '') AS vendor_item_id,
+             final_price, collected_at, raw_note, product_name,
+             ROW_NUMBER() OVER (
+               PARTITION BY product_id, IFNULL(vendor_item_id, '')
+               ORDER BY collected_at DESC
+             ) AS rn
+      FROM `{COMPETITOR_BQ_TABLE}`
+      WHERE source = 'pdp'
+        AND IFNULL(is_ours, FALSE) = FALSE
+        AND final_price > 0
+        AND collected_date >= DATE_SUB(CURRENT_DATE('Asia/Seoul'), INTERVAL @days DAY)
+    )
+    WHERE rn = 1
+    """
+    try:
+        job_config = bigquery.QueryJobConfig(query_parameters=[
+            bigquery.ScalarQueryParameter("days", "INT64", COMPETITOR_BQ_LOOKBACK_DAYS)
+        ])
+        rows = list(client.query(sql, job_config=job_config).result())
+    except Exception as e:
+        print(f"[COMP-BQ] 조회 실패: {e}")
+        return None
+
+    exact, by_pid = {}, {}
+    for r in rows:
+        ts = r.collected_at
+        if ts is None:
+            continue
+        ts_kst = ts.astimezone(KST)
+        item = {
+            "product_id": str(r.product_id or ''),
+            "vendor_item_id": str(r.vendor_item_id or ''),
+            "final_price": int(r.final_price or 0),
+            "collected_at": ts_kst,
+            # ★ 소비측 last_checked 로 그대로 들어가는 값 — now() 아님, BQ collected_at ★
+            "collected_at_str": format_kst_datetime(ts_kst),
+            "pack": _pack_from_raw_note(r.raw_note),
+            "product_name": r.product_name or '',
+        }
+        exact[(item["product_id"], item["vendor_item_id"])] = item
+        by_pid.setdefault(item["product_id"], []).append(item)
+    for pid in by_pid:
+        by_pid[pid].sort(key=lambda x: x["collected_at"], reverse=True)
+
+    snap = {"exact": exact, "by_pid": by_pid}
+    _competitor_bq_cache["snap"] = snap
+    _competitor_bq_cache["at"] = now_s
+    print(f"[COMP-BQ] 스냅샷 갱신: {len(exact)}개 옵션 / {len(by_pid)}개 상품 "
+          f"(최근 {COMPETITOR_BQ_LOOKBACK_DAYS}일)")
+    return snap
+
+
+def build_pack_prices(rows, rep_price, rep_pack):
+    """같은 상품(product_id)의 옵션 행들 → {병수: {price, vendor_item_id, collected_at, option_name}}.
+
+    위생검사: 병당 단가가 대표 옵션 병당 단가의 [PACK_UNIT_BAND_LO, HI] 밖이면 버린다.
+    옵션명 오파싱(예: 3병 묶음을 1병으로 읽음) 한 건이 그룹 전체 목표가를 무너뜨리는 걸 막는다.
+    같은 병수가 여럿이면 낮은 가격을 취한다(고객이 실제로 고르는 쪽)."""
+    out = {}
+    if not rows:
+        return out
+    rp = rep_pack if rep_pack else 1
+    if rep_price is None or rep_price <= 0 or rp <= 0:
+        return out
+    rep_unit = rep_price / float(rp)
+    if rep_unit <= 0:
+        return out
+    for r in rows:
+        pack = r.get("pack")
+        price = r.get("final_price")
+        if pack is None or price is None or price <= 0:
+            continue
+        unit = price / float(pack)
+        if not (rep_unit * PACK_UNIT_BAND_LO <= unit <= rep_unit * PACK_UNIT_BAND_HI):
+            print(f"[COMP-BQ][SKIP] pid={r.get('product_id')} vid={r.get('vendor_item_id')} "
+                  f"{pack}병 {price:,}원 = 병당 {unit:,.0f} (대표 병당 {rep_unit:,.0f} 대비 "
+                  f"{unit / rep_unit:.2f}배) — 위생검사 탈락, 옵션명 파싱 확인 필요")
+            continue
+        key = str(pack)
+        prev = out.get(key)
+        if prev is not None and prev.get("price") is not None and prev["price"] <= price:
+            continue
+        out[key] = {
+            "price": int(price),
+            "vendor_item_id": r.get("vendor_item_id", ''),
+            "collected_at": r.get("collected_at_str"),
+            "option_name": (r.get("product_name") or '')[:60],
+        }
+    return out
+
+
+def crawl_competitor_prices_bq(product_group, silent_jandi=False):
+    """[기본 경로] 경쟁가를 BQ(clo-b 브라우저 수집)에서 읽는다. 외부 API 호출 없음·비용 0.
+
+    반환 구조는 구 경로(crawl_competitor_prices_api)와 동일하게 유지한다
+    (success / price / competitor_id / competitor_name / error / old_price_kept).
+    호출부: /api/product-groups/<key>/crawl-competitors, auto-check-all, index.html crawlComp().
+
+    ★ 지키는 원칙 ★
+      1. last_checked 에는 BQ 의 collected_at 을 넣는다. 절대 now() 를 넣지 않는다.
+      2. BQ 에 해당 옵션 행이 없으면 값을 지어내지 않는다 — 기존 last_price/last_checked 를
+         그대로 두고 실패로 보고한다. 그러면 신선도 가드가 알아서 stale → FREEZE 판정한다.
+      3. 매칭 키는 vendorItemId 우선. config URL 에 vendorItemId 가 있으면 그 옵션과 정확히
+         일치하는 행만 쓴다 — productId 만으로 아무 행이나 집으면 3병 묶음가를 1병가로 오인해
+         그룹 전체 목표가가 튄다(실측: pid 7830558357 기본옵션 193,440 vs 1병 60,740).
+    """
+    results = []
+    competitors = product_group.get('competitors', [])
+    group_name = product_group.get('name', '')
+    snap = _competitor_bq_snapshot()
+
+    for competitor in competitors:
+        url = competitor.get('url')
+        if not url:
+            continue
+
+        old_price = competitor.get('last_price') or 0
+        result = {
+            "success": False,
+            "url": url,
+            "source": "bq",
+            "competitor_id": competitor.get('id', ''),
+            "competitor_name": competitor.get('name', ''),
+            "name": competitor.get('name', ''),
+        }
+
+        def _keep_old(reason, warn=True):
+            """값을 지어내지 않고 기존 경쟁가를 그대로 둔다 → 신선도 가드가 stale 로 잡는다."""
+            result["error"] = reason
+            result["old_price_kept"] = old_price
+            if warn:
+                print(f"[COMP-BQ] ⚠️ {competitor.get('name')}: {reason} "
+                      f"→ 기존 경쟁가 유지({old_price:,}원, 갱신 안 함)")
+            if warn and not silent_jandi:
+                send_jandi_notification(
+                    f"⚠️ [{group_name}] 경쟁가 BQ 조회 실패",
+                    (f"{competitor.get('name')}: {reason}\n\n"
+                     f"기존 경쟁가 {old_price:,}원을 그대로 둡니다(갱신 없음).\n"
+                     f"수집기(clo-b auto-collector) 확인 필요: {url}"),
+                    "yellow"
+                )
+            results.append(result)
+
+        if snap is None:
+            _keep_old("BigQuery 스냅샷 조회 실패")
+            continue
+
+        pid, vid = _parse_competitor_url(url)
+        if not pid:
+            _keep_old(f"URL 에서 productId 를 못 읽음: {url}")
+            continue
+
+        if vid:
+            row = snap["exact"].get((pid, vid))
+            if row is None:
+                _keep_old(f"BQ 에 해당 옵션 행 없음 (productId={pid}, vendorItemId={vid}) "
+                          f"— 수집기 옵션 수집 배포 여부 확인")
+                continue
+        else:
+            # config URL 에 vendorItemId 가 없는 경쟁사만 productId 폴백.
+            # 기본옵션 행(vendor_item_id 공백) 우선 — 옵션 행을 아무거나 집으면 병수가 어긋난다.
+            cands = snap["by_pid"].get(pid) or []
+            row = next((c for c in cands if not c["vendor_item_id"]), None)
+            if row is None and cands:
+                row = cands[0]
+            if row is None:
+                _keep_old(f"BQ 에 해당 상품 행 없음 (productId={pid})")
+                continue
+
+        new_price = int(row["final_price"] or 0)
+        if new_price <= 0:
+            _keep_old("BQ 행의 final_price 가 0 (비정상)")
+            continue
+
+        # 신규 수집이 없으면 갱신하지 않는다(타임스탬프 후퇴 금지).
+        prev_ts = _parse_iso_ts(competitor.get('last_checked'))
+        if prev_ts is not None and row["collected_at"] <= prev_ts:
+            age_h = (get_kst_now() - prev_ts).total_seconds() / 3600.0
+            if age_h <= COMPETITOR_MAX_AGE_HOURS:
+                # 기존 값이 아직 유효 → 정상. 매 사이클 '실패' 로 시끄럽게 굴지 않는다.
+                result["success"] = True
+                result["price"] = int(old_price)
+                result["unchanged"] = True
+                result["last_checked"] = competitor.get('last_checked')
+                result["note"] = "BQ 신규 수집 없음 — 기존 경쟁가 유효"
+                results.append(result)
+                continue
+            _keep_old(f"BQ 최신행이 기존 확인시각보다 오래됨 (수집 중단 의심, 기존 {age_h:.0f}h 경과)")
+            continue
+
+        # 오타/오파싱 가드 — 수동 입력과 같은 기준(±50%). 전환기에 기본옵션가가 대표 옵션 자리로
+        # 잘못 들어오는 사고를 여기서 잡는다. 거부 시 갱신하지 않으므로 결국 stale → FREEZE.
+        if old_price:
+            lo = int(old_price * (1 - COMPETITOR_JUMP_RATIO))
+            hi = int(old_price * (1 + COMPETITOR_JUMP_RATIO))
+            if not (lo <= new_price <= hi):
+                _keep_old(f"BQ 경쟁가 {new_price:,}원이 직전값 {old_price:,}원 대비 "
+                          f"±{int(COMPETITOR_JUMP_RATIO * 100)}% 범위({lo:,}~{hi:,}) 밖 — 갱신 거부. "
+                          f"수집 옵션(vendorItemId={row['vendor_item_id']}) 확인 필요")
+                continue
+
+        rep_pack = row.get("pack") or 1
+        pack_prices = build_pack_prices(snap["by_pid"].get(pid) or [], new_price, rep_pack)
+
+        competitor['last_price'] = new_price
+        # ★★★ BQ collected_at 그대로 — now() 금지 ★★★
+        # 수집이 멈추면 이 값이 늙어 get_competitor_freshness 가 stale 로 잡고 FREEZE 로 간다.
+        competitor['last_checked'] = row["collected_at_str"]
+        # 매 수집마다 통째 교체 — 사라진 옵션이 맵에 남아 조용히 쓰이는 걸 막는다.
+        competitor['pack_prices'] = pack_prices
+        competitor['pack_source'] = 'bq'
+
+        result.update({
+            "success": True,
+            "price": new_price,
+            "last_checked": row["collected_at_str"],
+            "vendor_item_id": row["vendor_item_id"],
+            "pack_count": rep_pack,
+            "pack_prices": pack_prices,
+        })
+        print(f"[COMP-BQ] ✅ {competitor.get('name')}: {new_price:,}원 "
+              f"(vid={row['vendor_item_id'] or '-'}, {rep_pack}병) "
+              f"collected_at={row['collected_at_str']} | 병수맵="
+              f"{ {k: v['price'] for k, v in sorted(pack_prices.items(), key=lambda x: int(x[0]))} }")
+        results.append(result)
+
+    return results
+
+
+def crawl_competitor_prices(product_group, silent_jandi=False):
+    """경쟁가 수집 진입점. 기본 = BQ(clo-b 브라우저 수집, 비용 0).
+
+    되돌리기: 환경변수 COMPETITOR_SOURCE=api → 구 유료 프록시 경로(Scrape.do/ScraperAPI).
+    구 경로 코드는 삭제하지 않았다(크레딧 충전 시 즉시 복귀 가능)."""
+    if COMPETITOR_SOURCE == 'api':
+        return crawl_competitor_prices_api(product_group, silent_jandi=silent_jandi)
+    return crawl_competitor_prices_bq(product_group, silent_jandi=silent_jandi)
 
 
 # ==================== 헬퍼 함수 (새 구조 지원) ====================
@@ -3110,6 +3467,7 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
             continue
         
         # 목표 가격 계산
+        pack_price, pack_reason, pack_fallback = None, "", False
         if price_frozen:
             # 낡은 경쟁가 → 재계산 금지. 직전에 발행했던 가격을 그대로 쓴다.
             frozen_price = product.get('current_price')
@@ -3124,15 +3482,33 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                 continue
             target_price = int(frozen_price)
         else:
+            # ★★★ 병수 매칭 (2026-08-20, 대표 지시) ★★★
+            # 우리 병수(multiplier)와 '같은 병수'의 경쟁사 실측가가 있으면 그걸 쓴다 — 곱하지 않는다.
+            # 없으면 종전 그대로 (1병가 - gap) × 병수 로 환산하고 fallback 임을 로그에 남긴다.
+            # 임의의 공격적 환산(최저 1정당가 적용 등)은 하지 않는다 — 승인 없이 가격을 더 내리지 않는다.
             if price_direction == 'lower':
-                base_price = (competitor_price - price_gap) * multiplier
+                pack_price, pack_reason = get_competitor_pack_price(group, multiplier)
+                if pack_price is not None:
+                    base_price = pack_price - price_gap
+                else:
+                    pack_fallback = True
+                    base_price = (competitor_price - price_gap) * multiplier
             else:
+                # 'higher' 방향은 기존 동작 유지(현재 전 그룹이 'lower' 라 실사용 경로 아님).
                 base_price = (competitor_price + price_gap) * multiplier
 
             if extra_discount > 0:
                 target_price = round(base_price * (1 - extra_discount / 100) / 10) * 10
             else:
                 target_price = round(base_price / 10) * 10
+
+            if price_direction == 'lower':
+                if pack_price is not None:
+                    print(f"[APPLY][COMP] {product_key}: 경쟁사 {multiplier}병 실측 {pack_price:,} "
+                          f"→ 목표 {target_price:,}")
+                else:
+                    print(f"[APPLY][COMP] {product_key}: 경쟁사 {multiplier}병 없음 "
+                          f"→ 1병×{multiplier} 환산(fallback), 목표 {target_price:,} ({pack_reason})")
 
         # 안전장치 적용 (하한 = effective_floor = max(min_price, be_floor))
         # 동결가에도 그대로 적용한다 — 원가가 오른 뒤라면 옛 가격도 원가밑일 수 있다.
@@ -3214,6 +3590,9 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                     "expected_final_price": expected_final,
                     "coupon_id": coupon_id,
                     "items_added": items_added,
+                    # 병수 매칭 경로 추적 (2026-08-20): 실측 병수가를 썼는지, 1병×N 환산이었는지
+                    "competitor_pack_price": pack_price,
+                    "pack_fallback": pack_fallback,
                     "success": items_added,  # 상품 연결 실패하면 실패 처리!
                     "error": "" if items_added else f"쿠폰 생성됨(ID:{coupon_id}) but 상품 연결 실패 - 쿠팡에서 할인 미적용"
                 })

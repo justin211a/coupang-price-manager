@@ -5920,50 +5920,112 @@ def _start_delayed_verification(all_results, checked_at, config):
     print(f"[VERIFY] 검증 스레드 시작 (15분 후 검증 → 실패 시 30분 후 재발행, 최대 {COUPON_MAX_RETRIES}회)")
 
 
-def _verify_coupon_application(all_results, config):
-    """쿠팡 API로 각 그룹별 쿠폰 활성 여부 검증 (쿠폰명 매칭 방식)"""
-    api = CoupangAPI(config)
-    
-    # 현재 활성 쿠폰 전체 조회
-    coupons_response = api.get_coupons("APPLIED")
-    active_coupons = []
-    if coupons_response.get('success'):
-        data = coupons_response.get('data', {})
+VERIFY_COUPON_PAGE_SIZE = 50
+VERIFY_COUPON_MAX_PAGES = 20
+
+
+def _fetch_all_applied_coupons(api, size=VERIFY_COUPON_PAGE_SIZE, max_pages=VERIFY_COUPON_MAX_PAGES):
+    """APPLIED 쿠폰을 마지막 페이지까지 조회. 반환 (coupons, None) 또는 (None, 오류).
+    한 페이지라도 실패하면 목록 전체를 버린다 — 부분 목록으로 판정하면 뒤 페이지 쿠폰이
+    '미발견'이 되어 헛재발행(할인 공백)을 부른다."""
+    coupons = []
+    seen_ids = set()
+    for page in range(1, max_pages + 1):
+        resp = api.get_coupons("APPLIED", page=page, size=size) or {}
+        if not resp.get('success'):
+            return None, f"page {page}: {resp.get('error') or '응답 없음'}"
+        data = resp.get('data', {})
+        content = []
         if isinstance(data, dict):
             inner = data.get('data', data)
             if isinstance(inner, dict):
-                active_coupons = inner.get('content', [])
+                if inner.get('success') is False:
+                    return None, f"page {page}: 쿠팡 응답 success=false"
+                content = inner.get('content') or []
             elif isinstance(inner, list):
-                active_coupons = inner
+                content = inner
         elif isinstance(data, list):
-            active_coupons = data
-    
-    print(f"[VERIFY] 활성 쿠폰 {len(active_coupons)}개 조회됨")
-    
+            content = data
+
+        new_count = 0
+        for c in content:
+            cid = c.get('couponId')
+            if cid is not None:
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+            coupons.append(c)
+            new_count += 1
+        # new_count==0: page 파라미터를 무시하고 같은 페이지를 돌려주는 응답 방어
+        if len(content) < size or new_count == 0:
+            return coupons, None
+    return None, f"{max_pages}페이지({max_pages * size}건) 초과 — 목록 불완전"
+
+
+def _verify_coupon_application(all_results, config):
+    """쿠팡 API로 각 그룹별 쿠폰 활성 여부 검증 (쿠폰명 매칭 방식).
+    그룹 account(tera/arta, 없으면 NOVA) 계정의 목록과 대조한다. 2026-09-17 이전엔 NOVA 목록
+    1페이지만 봐서 TERA/ARTA 그룹이 헛실패(→재발행×2, 발급마다 할인 공백)하거나 NOVA 동명
+    쿠폰에 매칭돼 헛통과했다."""
     groups = config.get('product_groups', {})
-    
+    coupon_cache = {}  # account(None=NOVA) -> (coupons | None, error | None)
+
+    def _active_coupons_for(group_config):
+        account = group_config.get('account') or None
+        if account not in coupon_cache:
+            try:
+                api = CoupangAPI.for_group(config, group_config)
+                coupons, err = _fetch_all_applied_coupons(api)
+            except Exception as e:
+                coupons, err = None, f"{type(e).__name__}: {e}"
+            if coupons is None:
+                print(f"[VERIFY] {account or 'nova'} 계정 쿠폰 조회 실패 — 이 계정 그룹은 검증 불가: {err}")
+            else:
+                print(f"[VERIFY] {account or 'nova'} 계정 활성 쿠폰 {len(coupons)}개 조회됨")
+            coupon_cache[account] = (coupons, err)
+        return coupon_cache[account]
+
+    def _multiplier(pk, product):
+        mult = product.get('multiplier')
+        if mult is None:
+            m = re.search(r'(\d+)', pk)
+            mult = int(m.group(1)) if m else 1
+        return mult
+
     for group_key, gr in all_results.items():
         if not gr.get('applied'):
             gr['verify_status'] = '발행 안 함'
             gr['verify_ok'] = None
             continue
-        
+
         group_config = groups.get(group_key, {})
         coupon_name = group_config.get('coupon_name', group_config.get('name', ''))
         products = group_config.get('products', {})
-        
+
+        active_coupons, fetch_err = _active_coupons_for(group_config)
+        if active_coupons is None:
+            # 조회 실패를 False(미적용)로 두면 재발행 루프가 멀쩡한 쿠폰을 취소·재발급해 할인 공백만 만든다.
+            # 재발행으로 조회 오류가 고쳐지지도 않으므로 None(재발행 제외) + 표시만 한다.
+            gr['verify_status'] = f"⚠️ 검증 불가 ({group_config.get('account') or 'nova'} 쿠폰 조회 실패: {str(fetch_err)[:80]})"
+            gr['verify_ok'] = None
+            gr['verify_unavailable'] = True
+            gr['verify_details'] = []
+            print(f"[VERIFY] {group_key}: {gr['verify_status']}")
+            continue
+        gr.pop('verify_unavailable', None)
+
         verified = 0
         failed = 0
         details = []
-        
+
         # 동적 상품 목록 (multiplier 기준 정렬)
-        sorted_prods = sorted(products.items(), key=lambda x: x[1].get('multiplier', int(re.search(r'(\d+)', x[0]).group(1)) if re.search(r'(\d+)', x[0]) else 1))
-        
+        sorted_prods = sorted(products.items(), key=lambda x: _multiplier(x[0], x[1]))
+
         for pk, product in sorted_prods:
             if not product.get('vendor_item_id'):
                 continue
-            
-            mult = product.get('multiplier', int(re.search(r'(\d+)', pk).group(1)) if re.search(r'(\d+)', pk) else 1)
+
+            mult = _multiplier(pk, product)
             label = f"{mult}병"
             
             # 쿠폰명에 그룹명+병수가 포함된 활성 쿠폰 찾기
@@ -5977,7 +6039,11 @@ def _verify_coupon_application(all_results, config):
                     break
             
             if found:
-                discount = found.get('discount', found.get('discountValue', 0))
+                discount = found.get('discount')
+                if discount is None:
+                    discount = found.get('discountValue')
+                if discount is None:
+                    discount = 0
                 verified += 1
                 details.append(f"✅ {product.get('name', pk)}: 쿠폰 활성 (할인 {int(discount):,}원, ID:{found.get('couponId')})")
             else:

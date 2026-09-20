@@ -1049,8 +1049,18 @@ def get_bigquery_client():
 
 # ==================== 쿠팡 API ====================
 
+# 쿠폰 상품 연결(POST /coupons/{id}/items) 전송 실패 재시도 (2026-09-20)
+#   쿠폰은 생성됐는데 연결 호출이 네트워크 타임아웃으로 끝나면 그 옵션은 다음 사이클(최대 4시간)까지
+#   기준가로 팔린다(09-20 20:01 피세틴 TERA 1개입 40,900→70,000원). 검증은 쿠폰명·APPLIED 만 봐서 못 잡는다.
+ADD_ITEMS_MAX_ATTEMPTS = 3       # 첫 호출 포함. 타임아웃 30초 × 3 = 옵션당 최악 약 100초
+ADD_ITEMS_RETRY_WAIT_SECONDS = 3  # n번째 재시도 전 3초 × n
+ADD_ITEMS_BREAKER_STREAK = 3     # 옵션 연속 N개가 끝내 실패하면 쿠팡 API 장애로 보고 재시도를 멈춘다(사이클 지연 방지)
+
+
 class CoupangAPI:
     """쿠팡 Open API 클라이언트"""
+
+    _add_items_fail_streak = 0   # 재시도하고도 연결 못 한 옵션의 연속 수 (프로세스 공유)
 
     def __init__(self, config, account=None):
         # 멀티 계정 (2026-06-11): account 지정 시 config['accounts'][account] 자격증명 사용.
@@ -1298,7 +1308,25 @@ class CoupangAPI:
             
             add_result = self.add_coupon_items(coupon_id, vendor_item_ids_list)
             print(f"[COUPON] add_result: {add_result}")
-            
+
+            # 전송 계층 실패(타임아웃·연결 끊김·5xx)는 다시 보낸다. 쿠팡이 거절한 것(4xx·failed_items)은
+            # 다시 보내도 같으니 재시도하지 않는다.
+            def _transport_failed(r):
+                return (not r.get('success') and not r.get('failed_items')
+                        and not str(r.get('error', '')).startswith('HTTP 4'))
+
+            attempts = 1
+            while (_transport_failed(add_result)
+                   and attempts < ADD_ITEMS_MAX_ATTEMPTS
+                   and CoupangAPI._add_items_fail_streak < ADD_ITEMS_BREAKER_STREAK):
+                wait = ADD_ITEMS_RETRY_WAIT_SECONDS * attempts
+                print(f"[COUPON] add_items 전송 실패({add_result.get('error')}) → {wait}초 후 재시도 {attempts + 1}/{ADD_ITEMS_MAX_ATTEMPTS}")
+                time_module.sleep(wait)
+                attempts += 1
+                add_result = self.add_coupon_items(coupon_id, vendor_item_ids_list)
+                print(f"[COUPON] add_result(retry {attempts}): {add_result}")
+            result['add_items_attempts'] = attempts
+
             # [CIR08] 충돌 감지 → 충돌 쿠폰 파기 후 재시도
             failed_items = add_result.get('failed_items', [])
             if failed_items:
@@ -1312,6 +1340,13 @@ class CoupangAPI:
                             conflict_coupon_id = int(match.group(1))
                             conflict_vid = fi.get('vendorItemId')
                             print(f"[COUPON] CIR08 conflict: vendorItem {conflict_vid} blocked by coupon {conflict_coupon_id}")
+
+                            # 충돌 상대가 방금 만든 이 쿠폰이면, 타임아웃 난 첫 요청이 사실은 들어간 것이다.
+                            # 이미 연결됐으니 성공이고, 제 쿠폰을 파기하면 안 된다.
+                            if conflict_coupon_id == int(coupon_id):
+                                print(f"[COUPON] vendorItem {conflict_vid} 는 이미 이 쿠폰({coupon_id})에 연결돼 있다 → 연결 성공으로 처리")
+                                result['items_added'] = True
+                                continue
 
                             # 보호 쿠폰(수동관리 특가 등) 이면 자동파기 금지 — _is_fixed 와 별개 레이어
                             if self._is_protected_coupon(conflict_coupon_id, protected_patterns):
@@ -1364,7 +1399,14 @@ class CoupangAPI:
             else:
                 result['items_added'] = False
                 result['items_add_error'] = add_result
-            
+
+            # 차단기: 재시도까지 하고도 전송 실패로 끝난 옵션이 연달아 나오면 쿠팡 API 장애다.
+            # 그때는 재시도를 멈춰 사이클(8그룹 순차)이 수십 분씩 늘어지지 않게 한다. 한 번 연결되면 초기화.
+            if result.get('items_added'):
+                CoupangAPI._add_items_fail_streak = 0
+            elif _transport_failed(add_result):
+                CoupangAPI._add_items_fail_streak += 1
+
             result['coupon_id'] = coupon_id
         else:
             print(f"[COUPON] Warning: coupon created but couponId not confirmed (requestedId: {requested_id})")
@@ -5513,11 +5555,12 @@ def _do_auto_check_all():
     
     groups = config.get('product_groups', {})
     all_results = {}
-    
+    CoupangAPI._add_items_fail_streak = 0   # 연결 재시도 차단기는 사이클 단위 — 지난 사이클의 장애를 끌고 오지 않는다
+
     for group_key, group in groups.items():
         if not group.get('enabled', True):
             continue
-        
+
         group_name = group.get('name', group_key)
         group_result = {
             'name': group_name,

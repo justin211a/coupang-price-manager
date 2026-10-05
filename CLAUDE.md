@@ -15,7 +15,11 @@
 - 고정 IP: 34.22.68.152 (Coupang WING 등록)
 
 ## 테스트
-- 라이브 API 없이 도는 단위 테스트: `test_add_items_retry.py` · `test_verify_coupon_accounts.py` · `test_protected_coupons.py` · `test_status.py`
+- 라이브 API 없이 도는 단위 테스트: `test_add_items_retry.py` · `test_verify_coupon_accounts.py` · `test_protected_coupons.py` · `test_status.py` · `test_price_lock.py`
+
+## 🔒 가격 잠금 (PRICE_LOCKS, 대표 2026-10-05)
+- 칼슘젤리(`calciumjelly_arta`)는 재고 소진 때문에 **판매량 우선·손해 금지**. `save_config` 가 사람 편집의 최고가 인상·손익분기 아래 설정을 409 로 거부한다.
+- 같은 표가 tds-portal `py/coupang_commerce/kr3_price_target.py` `PRICE_LOCKS` 에도 있다 — **두 곳을 같이 고친다.** 쿠팡 물류 할인이 끝나 손익분기가 오르면 `loss_floor` 를 두 곳 모두 갱신한다.
 - 실행: `PYTHONUTF8=1 python <파일>` — `requirements.txt` 가 설치된 환경 필요(flask 등). 전역에 없으면 임시 venv 를 만든다.
 
 ## 배포

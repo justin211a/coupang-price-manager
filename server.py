@@ -904,6 +904,64 @@ def overlay_preserved_fields(config, cur, preserve_policy=False):
     return config
 
 
+# 🔒 가격 잠금 (대표 2026-10-05 「칼슘젤리는 락장치를 걸어놔 — 가격을 바꾸려고 하면 재고 때문에
+#    판매량 위주로 반드시 빼야 된다, 안 그러면 다 손실이다」). 같은 규칙이 tds-portal
+#    py/coupang_commerce/kr3_price_target.py PRICE_LOCKS 에도 있다 — 두 곳을 같이 고친다.
+#  · 사람이 정하는 정책 필드(max_price·min_price)만 본다. 자동 사이클은 preserve_policy=True 로
+#    이 필드를 GCS 현재본으로 덮어쓰고 저장하므로 잠금에 걸리지 않는다(current_price 밴드 이동 무관).
+#  · 금지: ① 최고가 인상(현재 최고가·손익분기 중 큰 값 초과) ② 최저가·최고가를 손익분기 아래로(손해).
+#  · loss_floor = 손익분기(원가 5,455 + 현 쿠팡 물류 할인가, 2026-10-05). 물류 할인 종료 시 복귀는
+#    tds-portal rg_fee_watch → kr3_price_target(GCS 직접 쓰기) 경로라 이 잠금을 거치지 않는다.
+#  · 해제 = 이 dict 수정(대표 승인 후). 화면에서 우회 불가가 의도다.
+PRICE_LOCKS = {
+    "calciumjelly_arta": {
+        "label": "칼슘젤리(PRCJ)",
+        "why": ("유통기한 재고(약 4,500박스)를 판매 마감 전에 소진해야 한다 — 판매량 위주로 반드시 빼야 하고, "
+                "안 팔리면 전부 손실이다. 이익은 0이어도 되고 손해만 금지 (대표 2026-10-05)"),
+        "loss_floor": {"1bottle": 8997, "2bottle": 16429, "3bottle": 23861, "4bottle": 31293, "6bottle": 46158},
+    },
+}
+
+
+class PriceLockError(Exception):
+    pass
+
+
+@app.errorhandler(PriceLockError)
+def _price_lock_handler(e):
+    # 잠금 위반은 화면에 사유가 그대로 보이게 409 JSON 으로 돌려준다(이 예외에만 걸린다).
+    return jsonify({"error": str(e), "price_lock": True}), 409
+
+
+def find_price_lock_violations(config, cur):
+    """잠긴 그룹의 사람 소유 가격 필드가 잠금을 어기면 위반 문장 목록. 순수 로직(단위 테스트 대상)."""
+    out = []
+    if not isinstance(config, dict) or not isinstance(cur, dict):
+        return out
+    for gk, lk in PRICE_LOCKS.items():
+        g = (config.get('product_groups') or {}).get(gk)
+        cg = (cur.get('product_groups') or {}).get(gk)
+        if not isinstance(g, dict) or not isinstance(cg, dict):
+            continue
+        cprods = cg.get('products') or {}
+        for pk, prod in (g.get('products') or {}).items():
+            cp = cprods.get(pk)
+            if not isinstance(prod, dict) or not isinstance(cp, dict):
+                continue
+            floor = lk['loss_floor'].get(pk)
+            old_max = cp.get('max_price')
+            new_max, new_min = prod.get('max_price'), prod.get('min_price')
+            if isinstance(new_max, (int, float)) and isinstance(old_max, (int, float)):
+                ceiling = max(old_max, floor or 0)
+                if new_max > ceiling and new_max != old_max:
+                    out.append(f"{lk['label']} {pk} 최고가 인상 {int(old_max):,} → {int(new_max):,} 금지")
+            if floor:
+                for name, v, ov in (('최고가', new_max, old_max), ('최저가', new_min, cp.get('min_price'))):
+                    if isinstance(v, (int, float)) and v < floor and v != ov:
+                        out.append(f"{lk['label']} {pk} {name} {int(v):,} = 손익분기 {floor:,} 아래(손해) 금지")
+    return out
+
+
 def save_config(config, preserve_policy=False):
     """설정 파일 저장 (GCS + 로컬 둘 다).
 
@@ -924,12 +982,21 @@ def save_config(config, preserve_policy=False):
     서비스가 '로드 당시의 낡은 be_floor' 로 통째로 덮어써 되돌린다(11일간 stale HOLD 재발 원인).
     저장 직전 현재 GCS 의 be_floor 를 다시 읽어 overlay 함으로써 producer 값이 클로버되지
     않게 한다. (be_floor 외 키는 그대로 저장 — 서비스 정상 동작 불변.)"""
+    cur = None
     if HAS_GCS:
         try:
             cur = load_from_gcs(GCS_CONFIG_PATH)
             overlay_preserved_fields(config, cur, preserve_policy)
         except Exception as e:
             print(f"[Config] be_floor/정책 보존 병합 스킵(비차단): {e}")
+    # 🔒 가격 잠금 — 보존 병합 뒤 판정(자동 사이클은 정책 필드가 GCS 값으로 돌아와 걸리지 않는다)
+    violations = find_price_lock_violations(config, cur) if cur else []
+    if violations:
+        msg = "🔒 가격 잠금으로 저장 거부 — " + " / ".join(violations)
+        for lk in PRICE_LOCKS.values():
+            msg += f"\n사유: {lk['why']}"
+        print(f"[PriceLock] {msg}")
+        raise PriceLockError(msg)
 
     # 1. 로컬 저장 (백업)
     with open(CONFIG_FILE, 'w', encoding='utf-8') as f:

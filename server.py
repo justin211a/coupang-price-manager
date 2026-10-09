@@ -5640,18 +5640,26 @@ def _do_auto_check_all():
         
         # 1단계: 경쟁사 크롤링
         competitors = group.get('competitors', [])
+        # 2026-10-09: 경쟁사 0건이면 예전엔 여기서 continue 해 2단계(쿠폰 재발행)까지 건너뛰었다.
+        #   4시간 쿠폰이 만료돼도 재발행되지 않아 정가로 노출됐다(09-05 멜라더블, 10-07~ 브레인·파비플로라·
+        #   레스베라트롤 TERA 쿠폰 공백 가드 G1). 대표 「타임세일은 계속 걸려야 한다」.
+        #   크롤·추종 불가 스캔만 건너뛰고 발행은 탄다 — _apply_group_prices_core 가 경쟁사 미등록을
+        #   「가격 동결」(직전 발행가 current_price 로 재발행)로 처리하므로 가격은 바뀌지 않는다.
         if not competitors:
-            group_result['crawl'] = 'no competitors'
-            all_results[group_key] = group_result
-            continue
-        
+            group_result['crawl'] = 'no competitors (가격 동결 재발행)'
+            crawl_results = []
+        else:
+            crawl_results = None
+
         old_prices = {c.get('id', ''): c.get('last_price', 0) for c in competitors}
-        
-        crawl_results = crawl_competitor_prices(group, silent_jandi=True)
-        save_config(config)  # 크롤링 결과 저장
+
+        if crawl_results is None:
+            crawl_results = crawl_competitor_prices(group, silent_jandi=True)
+            save_config(config)  # 크롤링 결과 저장
         
         success_count = sum(1 for r in crawl_results if r['success'])
-        group_result['crawl'] = f"{success_count}/{len(crawl_results)} success"
+        if competitors:
+            group_result['crawl'] = f"{success_count}/{len(crawl_results)} success"
         
         # 크롤링 전체 실패 경고
         if success_count == 0 and len(crawl_results) > 0:

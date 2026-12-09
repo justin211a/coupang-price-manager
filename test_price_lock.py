@@ -44,13 +44,10 @@ new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["1bottle"
 check("1개 최고가 인상 12,400 → 거부", any("최고가 인상" in x for x in V(new, cur)), V(new, cur))
 
 new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["2bottle"].update(max_price=16900, min_price=16890, current_price=16900)
-check("2개 인하 16,900(하한 3,998 이상) → 허용", V(new, cur) == [], V(new, cur))
+check("2개 인하 16,900(손익분기 16,429 이상) → 허용", V(new, cur) == [], V(new, cur))
 
-new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["6bottle"].update(max_price=8800, min_price=8790)
-check("6개 8,800 = 하한 8,879(팔 때 드는 돈) 아래 → 거부", any("손익분기" in x for x in V(new, cur)), V(new, cur))
-
-new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["6bottle"].update(max_price=41900, min_price=41890, current_price=41900)
-check("6개 41,900(12-05 최저가 목표) → 허용", V(new, cur) == [], V(new, cur))
+new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["6bottle"].update(max_price=46100, min_price=46090)
+check("6개 46,100 = 손익분기 46,158 아래 → 거부", any("손익분기" in x for x in V(new, cur)), V(new, cur))
 
 new = cfg(CUR); new["product_groups"]["calciumjelly_arta"]["products"]["1bottle"]["current_price"] = 10890
 check("엔진의 current_price 밴드 이동 → 무관", V(new, cur) == [], V(new, cur))
@@ -62,8 +59,8 @@ c0 = cfg(CUR, "meladouble_arta"); n0 = cfg(CUR, "meladouble_arta"); n0["product_
 check("다른 그룹(멜라) 인상 → 잠금 무관", V(n0, c0) == [], V(n0, c0))
 
 # 손익분기 아래 → 손익분기까지 올리는 건 손해 방지라 허용
-low = copy.deepcopy(CUR); low["2bottle"].update(max_price=3500, min_price=3490)
-new = cfg(low); new["product_groups"]["calciumjelly_arta"]["products"]["2bottle"].update(max_price=3998, min_price=3998)
+low = copy.deepcopy(CUR); low["2bottle"].update(max_price=15000, min_price=14990)
+new = cfg(low); new["product_groups"]["calciumjelly_arta"]["products"]["2bottle"].update(max_price=16429, min_price=16429)
 check("손익분기 아래였던 값을 손익분기까지 인상 → 허용", V(new, cfg(low)) == [], V(new, cfg(low)))
 
 # save_config 는 위반 시 저장 전에 예외 — GCS·로컬 쓰기 0

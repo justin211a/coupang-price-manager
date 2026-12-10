@@ -31,6 +31,18 @@ DEAD_WAIT = 2
 LINK_POLLS = 4              # 연결 확인: 3초 간격 4번(12초)
 LINK_WAIT = 3
 LIST_MAX_PAGES = 10
+LAST_ERROR = ""             # 마지막 조회 실패 이유(로그용 — 12-10 18:31 칼슘젤리 대조가 이유 없이 건너뜀)
+
+
+def _note(what, r):
+    global LAST_ERROR
+    if isinstance(r, Exception):
+        why = f"{type(r).__name__}: {r}"
+    elif isinstance(r, dict):
+        why = str(r.get('error') or r.get('data') or r)
+    else:
+        why = repr(r)
+    LAST_ERROR = f"{what}: {why[:200]}"
 
 
 def _inner(r):
@@ -65,10 +77,13 @@ def coupon_items(api, cid):
     vids, page = set(), 0
     while page < LIST_MAX_PAGES:
         try:
-            inner = _inner(fn(cid, page))
-        except Exception:
+            r = fn(cid, page)
+        except Exception as e:
+            _note(f"쿠폰 {cid} 옵션 목록", e)
             return None
+        inner = _inner(r)
         if inner is None:
+            _note(f"쿠폰 {cid} 옵션 목록", r)
             return None
         for it in inner.get('content') or []:
             if isinstance(it, dict) and it.get('vendorItemId') and (it.get('status') or 'APPLIED') == 'APPLIED':
@@ -86,10 +101,13 @@ def applied_coupons(api, name_part=None, exclude=None):
     out, page = [], 1
     while page <= LIST_MAX_PAGES:
         try:
-            inner = _inner(api.get_coupons("APPLIED", page=page, size=50))
-        except Exception:
+            r = api.get_coupons("APPLIED", page=page, size=50)
+        except Exception as e:
+            _note(f"활성 쿠폰 목록 {page}쪽", e)
             return None
+        inner = _inner(r)
         if inner is None:
+            _note(f"활성 쿠폰 목록 {page}쪽", r)
             return None
         for c in inner.get('content') or []:
             if not isinstance(c, dict) or not c.get('couponId'):
@@ -119,6 +137,10 @@ def attached_map(api, name_part, exclude=None):
     for c in cands:
         items = coupon_items(api, c['coupon_id'])
         if items is None:
+            # 방금 끊은 쿠폰은 목록엔 잠깐 남고 옵션 조회는 안 될 수 있다 — 끊긴 게 확인되면 빼고 계속
+            st = coupon_status(api, c['coupon_id'])
+            if st and st != 'APPLIED':
+                continue
             return None
         for vid in items:
             m.setdefault(vid, []).append(c)

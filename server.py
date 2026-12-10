@@ -3832,7 +3832,12 @@ def _reconcile_group(group_key, group, api, ctx, contract_id):
     hours = group.get('discount_hours', 4)
     amap = coupon_sure.attached_map(api, coupon_name)
     if amap is None:
-        rep_["error"] = "쿠폰 조회 실패 — 대조 건너뜀"
+        # 한 번 실패로 건너뛰지 않는다(12-10 18:31 칼슘젤리) — 이유를 남기고 3초 뒤 다시
+        print(f"[RECONCILE] {group_key}: 쿠폰 조회 실패, 3초 뒤 다시 — {coupon_sure.LAST_ERROR}")
+        time_module.sleep(3)
+        amap = coupon_sure.attached_map(api, coupon_name)
+    if amap is None:
+        rep_["error"] = f"쿠폰 조회 실패 — 대조 건너뜀 ({coupon_sure.LAST_ERROR})"
         print(f"[RECONCILE] {group_key}: {rep_['error']}")
         return rep_
     entries = ctx["entries"]

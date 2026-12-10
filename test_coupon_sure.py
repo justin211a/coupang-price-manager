@@ -51,6 +51,9 @@ class FakeCoupang:
         self.add_mode = 'DONE'      # 'DONE' | 'REQUESTED'(끝까지 처리 중)
         self.cancels = []
         self.created = []
+        self.list_fail = 0         # 활성 쿠폰 목록이 앞으로 N번 실패
+        self.items_fail = set()    # 옵션 목록 조회가 실패하는 쿠폰
+        self.ghost = set()         # 끊겼는데 목록엔 아직 APPLIED 로 보이는 쿠폰
 
     def add(self, cid, name, discount, vids, status='APPLIED'):
         self.coupons[cid] = {"status": status, "items": {str(v) for v in vids}, "discount": discount, "name": name}
@@ -94,6 +97,8 @@ class FakeCoupang:
             self.reqs[rid] = ('add', int(m.group(1)), data["vendorItems"])
             return ok({"content": {"requestedId": rid}})
         if m and method == 'GET':
+            if int(m.group(1)) in self.items_fail:
+                return {"success": False, "error": "HTTP 400 쿠폰 없음"}
             c = self.coupons.get(int(m.group(1)))
             items = sorted(c["items"]) if c and c["status"] == 'APPLIED' else []
             return ok({"content": [{"vendorItemId": int(v), "status": "APPLIED"} for v in items],
@@ -114,8 +119,11 @@ class FakeCoupang:
         if method == 'GET' and path.endswith('/coupons'):
             if q.get('page') == '0':
                 return {"success": False, "error": "HTTP 400"}
+            if self.list_fail > 0:
+                self.list_fail -= 1
+                return {"success": False, "error": "<urlopen error timed out>"}
             rows = [{"couponId": c, "promotionName": x["name"], "status": x["status"], "discount": float(x["discount"]),
-                     "endAt": "2026-12-10 22:00:00"} for c, x in self.coupons.items() if x["status"] == 'APPLIED']
+                     "endAt": "2026-12-10 22:00:00"} for c, x in self.coupons.items() if x["status"] == 'APPLIED' or c in self.ghost]
             return ok({"content": rows, "pagination": {"currentPage": 1, "totalPages": 1}})
         raise AssertionError(f"모르는 호출 {method} {path} {query}")
 
@@ -306,6 +314,29 @@ w.add(201, "다른 제품 1병 1,000원", 1000, [B])
 api = TestAPI(w)
 m = cs.attached_map(api, NAME)
 check("이름 맞는 쿠폰만 뒤집음", m == {A: [m[A][0]]} and m[A][0]["coupon_id"] == 101, m)
+
+print("\n[7] 대조 조회가 한 번 실패 → 3초 뒤 다시 해서 대조함")
+w = FakeCoupang()
+w.add(101, f"{NAME} 1병 45,100원", 45100, [A])
+w.list_fail = 1
+api = TestAPI(w)
+ctx = {"entries": {A: server._issue_entry("prime_spermidine_tera", GROUP, "1bottle", 5999, 45100, 75000, 29900, 4)},
+       "wanted": {}, "cleaned": True, "alerts": [], "sale_seen": {}, "link_alerts": []}
+rep = server._reconcile_group("prime_spermidine_tera", GROUP, api, ctx, 1)
+check("다시 조회해서 기록을 101 로 고침", not rep.get("error") and ctx["entries"][A]["coupon_id"] == 101, rep)
+check("실패 이유가 남음", "timed out" in cs.LAST_ERROR, cs.LAST_ERROR)
+
+print("\n[7b] 방금 끊긴 쿠폰이 목록에 남아 옵션 조회가 안 됨 → 빼고 계속")
+w = FakeCoupang()
+w.add(101, f"{NAME} 1병 45,100원", 45100, [A])
+w.add(102, f"{NAME} 2병 92,100원", 92100, [B], status='EXPIRED')
+w.ghost.add(102)
+w.items_fail.add(102)
+api = TestAPI(w)
+m = cs.attached_map(api, NAME)
+check("끊긴 102 는 빼고 101 만", m is not None and list(m) == [A], m)
+w.coupons[102]["status"] = 'APPLIED'
+check("살아 있는 쿠폰 조회 실패면 None(모르면 손대지 않음)", cs.attached_map(api, NAME) is None)
 
 print(f"\n결과: {passed} 통과 / {failed} 실패")
 sys.exit(1 if failed else 0)

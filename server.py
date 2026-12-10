@@ -6794,7 +6794,8 @@ def _collect_order_lines(days_back, statuses, samples=None):
         except Exception as e:
             errors[f"{acct}:sheet"] = str(e)[:200]
         try:
-            for o in _fetch_rg_orders(api, d0.strftime('%Y%m%d'), now.strftime('%Y%m%d')):
+            # paidDateTo 는 그 날 0시까지라 오늘 주문이 빠진다(12-10 실측) → 내일까지
+            for o in _fetch_rg_orders(api, d0.strftime('%Y%m%d'), (now + timedelta(days=1)).strftime('%Y%m%d')):
                 lines.extend(price_watch.order_lines(o, 'rg'))
                 if samples is not None and f"{acct}:rg" not in samples and o.get('orderItems'):
                     samples[f"{acct}:rg"] = {"order_keys": sorted(o.keys()),

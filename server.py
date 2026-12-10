@@ -22,6 +22,7 @@ import threading
 import functools
 import re
 from datetime import datetime, timedelta, timezone
+import price_watch  # 2026-12-10 가격 사고 차단 장치(5분 감시) — 판정·조치 로직
 from flask import Flask, jsonify, request, send_from_directory, Response, redirect, session, make_response
 
 # 크롤링
@@ -64,8 +65,8 @@ GCS_CONFIG_PATH = 'config.json'
 GCS_HISTORY_PATH = 'price_history.json'
 
 # 버전 정보
-APP_VERSION = "33.13"
-BUILD_DATE = "2026-07-30"
+APP_VERSION = "33.14"
+BUILD_DATE = "2026-12-10"
 
 # 한국 시간대 (UTC+9)
 KST = timezone(timedelta(hours=9))
@@ -1212,12 +1213,18 @@ class CoupangAPI:
         """판매가 변경"""
         path = f"/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/{vendor_item_id}/prices/{price}"
         query = "forceSalePriceUpdate=true"
-        return self._request("PUT", path, query)
+        r = self._request("PUT", path, query)
+        if r.get('success'):
+            _mark_own_price_change(vendor_item_id)   # 판매가 변경 알림에서 우리 변경은 뺀다(2026-12-10)
+        return r
     
     def update_original_price(self, vendor_item_id, price):
         """정가 변경"""
         path = f"/v2/providers/seller_api/apis/api/v1/marketplace/vendor-items/{vendor_item_id}/original-prices/{price}"
-        return self._request("PUT", path)
+        r = self._request("PUT", path)
+        if r.get('success'):
+            _mark_own_price_change(vendor_item_id)
+        return r
     
     # ==================== 계약서 API ====================
     
@@ -3728,8 +3735,119 @@ def apply_group_prices(group_key):
     return _apply_group_prices_core(group_key, silent_jandi=False)
 
 
+_GROUP_BUSY_MEM = set()  # 지금 쿠폰을 끊고 새로 내는 중인 그룹(5분 감시가 건너뜀)
+
+
 def _apply_group_prices_core(group_key, silent_jandi=False):
+    """제품 그룹 쿠폰 발행 — 가격 감시(price_watch)용 앞뒤 처리를 감싼다 (2026-12-10).
+    · 도는 동안 그룹에 「발행 중」 표시(메모리 + coupon_state.json busy) → 5분 감시가 이 그룹을 건너뛴다
+      (기존 쿠폰을 다 끊고 새로 내는 사이라 쿠폰이 잠깐 빈다).
+    · 끝나면 이 그룹의 쿠폰 기록을 새로 낸 것으로 바꾼다(끊긴 쿠폰 번호가 남아 헛조치하지 않게).
+    · 쿠폰 낼 때 판매가가 지난 회차와 다르면 알림 한 번."""
+    ctx = {"entries": {}, "cleaned": False, "alerts": [], "sale_seen": {}, "prev_state": price_watch.empty_state()}
+    _GROUP_BUSY_MEM.add(group_key)
+    try:
+        ctx["prev_state"] = price_watch.norm_state(load_coupon_state())
+        now_iso = price_watch.iso(get_kst_now())
+
+        def _busy(s):
+            s = price_watch.norm_state(s)
+            s["busy"][group_key] = now_iso
+            return s
+        update_coupon_state(_busy)
+    except Exception as e:
+        print(f"[WATCH] {group_key}: 발행 중 표시 실패(비차단): {e}")
+    try:
+        return _apply_group_prices_core_inner(group_key, silent_jandi, ctx)
+    finally:
+        _GROUP_BUSY_MEM.discard(group_key)
+        try:
+            seen_at = price_watch.iso(get_kst_now())
+
+            def _done(s):
+                s = price_watch.norm_state(s)
+                s["busy"].pop(group_key, None)
+                if ctx["cleaned"]:
+                    for vid in [v for v, c in s["coupons"].items()
+                                if isinstance(c, dict) and c.get("group") == group_key]:
+                        s["coupons"].pop(vid, None)
+                s["coupons"].update(ctx["entries"])
+                for vid, price in ctx["sale_seen"].items():
+                    s["sale_seen"][vid] = {"price": price, "at": seen_at}
+                return s
+            update_coupon_state(_done)
+        except Exception as e:
+            print(f"[WATCH] {group_key}: 쿠폰 기록 저장 실패: {e}")
+            log_action("PRICE_WATCH_ERROR", f"쿠폰 기록 저장 실패 ({group_key}): {e}")
+        if ctx["alerts"]:
+            try:
+                send_jandi_notification(
+                    f"⚠️ 쿠팡 판매가 변경 감지 — {(load_config() or {}).get('product_groups', {}).get(group_key, {}).get('name', group_key)}",
+                    "\n".join(ctx["alerts"][:6]), "red", force=True)
+            except Exception as e:
+                print(f"[WATCH] 판매가 변경 알림 실패: {e}")
+
+
+def _issue_entry(group_key, group, product_key, coupon_id, discount, sale, target, hours):
+    now = get_kst_now()
+    return {"group": group_key, "product": product_key, "account": group.get('account') or 'nova',
+            "coupon_id": coupon_id, "discount": int(discount), "sale_at_issue": int(sale),
+            "target": int(target), "issued_at": price_watch.iso(now),
+            "end_at": price_watch.iso(now + timedelta(minutes=1, hours=float(hours or 4))), "by": "cycle"}
+
+
+def _recheck_after_issue(api, group_key, group, product_key, vendor_item_id, coupon_id, sale_before,
+                         target_price, effective_floor, contract_id, discount_hours, coupon_name,
+                         multiplier, protected_patterns):
+    """쿠폰이 붙은 뒤 판매가를 한 번 더 읽는다(12-07: 쿠폰이 걸린 사이 자동가격조정이 판매가를 내림).
+    달라졌으면 그 자리에서 끊고 새 판매가로 다시 계산해 한 번 다시 낸다. 다시 못 내면 쿠폰 없이 둔다.
+    반환 {"changed", "sale_after", "entry"(새 쿠폰 기록|None), "discount", "coupon_id", "note"}"""
+    sale_after = price_watch.read_sale(api, vendor_item_id)
+    out = {"changed": False, "sale_after": sale_after, "entry": None, "discount": None,
+           "coupon_id": coupon_id, "note": ""}
+    if not sale_after or sale_after == sale_before:
+        return out
+    out["changed"] = True
+    cr = api.cancel_coupon(coupon_id)
+    if not cr.get('success'):
+        out["note"] = f"판매가가 {sale_before:,}→{sale_after:,} 로 바뀌었는데 쿠폰 {coupon_id} 끊기 실패"
+        out["entry"] = _issue_entry(group_key, group, product_key, coupon_id, sale_before - target_price,
+                                    sale_before, target_price, discount_hours)
+        return out
+    out["coupon_id"] = None
+    new_disc = sale_after - target_price
+    if new_disc <= 0 or not check_floor_guard(sale_after - new_disc, effective_floor):
+        out["note"] = (f"판매가가 쿠폰 내는 사이 {sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 끊었습니다"
+                       f"(다시 낼 필요 없음/불가 — 쿠폰 없이 {sale_after:,}원)")
+        return out
+    try:
+        r2 = api.create_instant_coupon(
+            vendor_item_ids=[vendor_item_id], discount_amount=new_disc, contract_id=contract_id,
+            hours=discount_hours, title=f"{coupon_name} {multiplier}병 {new_disc:,}원",
+            protected_patterns=protected_patterns)
+    except Exception as e:
+        r2 = {"success": False, "error": str(e)}
+    if r2.get('success') and r2.get('items_added') and r2.get('coupon_id'):
+        out.update(discount=new_disc, coupon_id=r2['coupon_id'],
+                   entry=_issue_entry(group_key, group, product_key, r2['coupon_id'], new_disc,
+                                      sale_after, target_price, discount_hours),
+                   note=f"판매가가 쿠폰 내는 사이 {sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 {new_disc:,}원으로 다시 냈습니다")
+    else:
+        if r2.get('coupon_id'):
+            try:
+                api.cancel_coupon(r2['coupon_id'])
+            except Exception:
+                pass
+        out["note"] = (f"판매가가 쿠폰 내는 사이 {sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 끊었고 "
+                       f"다시 내기 실패 — 쿠폰 없이 {sale_after:,}원")
+    return out
+
+
+def _apply_group_prices_core_inner(group_key, silent_jandi=False, _watch_ctx=None):
     """제품 그룹의 1+3+6병 전체 쿠폰 발행 (기존 쿠폰 파기 포함)"""
+    if _watch_ctx is None:
+        _watch_ctx = {"entries": {}, "cleaned": False, "alerts": [], "sale_seen": {},
+                      "prev_state": price_watch.empty_state()}
     config = load_config()
     if not config:
         return jsonify({"error": "설정 파일이 없습니다"}), 404
@@ -3788,7 +3906,8 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
     cleanup = cleanup_group_coupons(api, group_name, coupon_name, fixed_coupon_keywords, protected_patterns)
     cancelled_coupons = cleanup.get('cancelled', [])
     blocked_coupons = cleanup.get('blocked', [])
-    
+    _watch_ctx["cleaned"] = True   # 이 그룹의 지난 쿠폰은 끊겼다 → 끝나면 기록을 새 쿠폰으로 바꾼다
+
     if cancelled_coupons:
         print(f"[APPLY] Cleaned up {len(cancelled_coupons)} old coupons")
         time_module.sleep(2)  # 파기 처리 대기
@@ -3885,6 +4004,21 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                     elif isinstance(items, dict):
                         actual_sale_price = items.get('salePrice', 0)
         
+        if actual_sale_price:
+            # ★ 판매가가 지난 회차와 다르면 알림 (2026-12-10, 12-07 자동가격조정 사고) ★
+            # 우리 update_price 로 바꾼 것은 뺀다. tds-portal 가격 도구가 바꾼 것은 구별 못 해 그대로 알린다.
+            _vid_s = str(vendor_item_id)
+            _watch_ctx["sale_seen"][_vid_s] = int(actual_sale_price)
+            try:
+                _prev = price_watch.previous_sale(_watch_ctx["prev_state"], _vid_s)
+                _since = (_watch_ctx["prev_state"]["coupons"].get(_vid_s) or {}).get('issued_at')
+                if _prev and _prev != int(actual_sale_price) and \
+                        not price_watch.own_change_since(_watch_ctx["prev_state"], _vid_s, _since):
+                    _watch_ctx["alerts"].append(price_watch.sale_change_line(
+                        product.get('name', product_key), _prev, actual_sale_price))
+            except Exception as e:
+                print(f"[WATCH] 판매가 비교 실패(비차단): {e}")
+
         if not actual_sale_price:
             # API 조회 실패 시 config 값 사용 (경고 포함)
             actual_sale_price = config_original_price
@@ -4045,7 +4179,37 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                 coupon_id = coupon_result.get('coupon_id')
                 items_added = coupon_result.get('items_added', False)
                 expected_final = actual_sale_price - discount_amount
-                
+                recheck_note = ""
+                if items_added and coupon_id:
+                    _watch_ctx["entries"][str(vendor_item_id)] = _issue_entry(
+                        group_key, group, product_key, coupon_id, discount_amount,
+                        actual_sale_price, target_price, discount_hours)
+                    # ★ 쿠폰이 붙은 뒤 판매가 한 번 더 (2026-12-10) ★
+                    try:
+                        rc = _recheck_after_issue(
+                            api, group_key, group, product_key, vendor_item_id, coupon_id,
+                            int(actual_sale_price), target_price, effective_floor, contract_id,
+                            discount_hours, coupon_name, multiplier, protected_patterns)
+                    except Exception as e:
+                        rc = {"changed": False}
+                        print(f"[WATCH] 발행 후 판매가 재확인 실패(비차단): {e}")
+                    if rc.get("changed"):
+                        recheck_note = rc["note"]
+                        print(f"[WATCH][RECHECK] {group_key}/{product_key}: {recheck_note}")
+                        _watch_ctx["alerts"].append(f"{product.get('name', product_key)}: {recheck_note}")
+                        _watch_ctx["sale_seen"][str(vendor_item_id)] = int(rc["sale_after"])
+                        if rc.get("entry"):
+                            _watch_ctx["entries"][str(vendor_item_id)] = rc["entry"]
+                        else:
+                            _watch_ctx["entries"].pop(str(vendor_item_id), None)
+                        if rc.get("coupon_id") != coupon_id:
+                            coupon_id = rc.get("coupon_id")
+                            items_added = bool(coupon_id)
+                            actual_sale_price = int(rc["sale_after"])
+                            if rc.get("discount"):
+                                discount_amount = rc["discount"]
+                            expected_final = actual_sale_price - (discount_amount if coupon_id else 0)
+
                 products[product_key]['current_price'] = target_price
                 results.append({
                     "product": product.get('name', product_key),
@@ -4060,7 +4224,8 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                     "competitor_pack_price": pack_price,
                     "pack_fallback": pack_fallback,
                     "success": items_added,  # 상품 연결 실패하면 실패 처리!
-                    "error": "" if items_added else f"쿠폰 생성됨(ID:{coupon_id}) but 상품 연결 실패 - 쿠팡에서 할인 미적용"
+                    "recheck": recheck_note,
+                    "error": "" if items_added else (recheck_note or f"쿠폰 생성됨(ID:{coupon_id}) but 상품 연결 실패 - 쿠팡에서 할인 미적용")
                 })
             else:
                 error_msg = coupon_result.get('error', 'Unknown error')
@@ -6327,6 +6492,381 @@ if os.environ.get('K_SERVICE'):
     _startup_thread = threading.Thread(target=_startup_scheduled_check, daemon=True)
     _startup_thread.start()
     print("[STARTUP] 자동 스케줄러 백그라운드 스레드 시작됨 (15초 후 실행)")
+
+
+# ==================== [2026-12-10] 가격 사고 차단 장치 (5분 감시 · 판매 급증 감시) ====================
+# 배경: 12-07 ARTA 칼슘젤리 1팩이 3,390원에 238개 팔렸다(목표 9,900). 판매가 18,900 + 쿠폰 9,000 이
+#   걸린 사이 쿠팡 자동가격조정이 판매가를 12,390 으로 내렸는데, 엔진은 4시간마다 쿠폰을 낼 때만 판매가를
+#   읽어 몰랐다(11-30 도 같은 일). 대표 12-10 「앞으로 이런 사고가 발생하지 않아야해」 · 요청 #1210-ebac04.
+# 할 수 있는 일은 「그 옵션 쿠폰을 끊고 같은 목표가로 다시 내기」와 「알림」뿐 — 목표가·판매가·하한은 안 바꾼다.
+# 판정·조치 로직 = price_watch.py(순수 함수, test_price_watch.py). 여기는 저장소·API·주소만.
+# 끄기 = Cloud Scheduler coupang-price-watch / coupang-sales-watch 일시정지(코드는 그대로 둬도 아무 일 안 함).
+
+COUPON_STATE_PATH = 'coupon_state.json'
+PRICE_WATCH_LOG_PATH = 'price_watch_log.json'
+SALES_BASELINE_PATH = 'sales_baseline.json'
+_COUPON_STATE_LOCAL = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'coupon_state.json')
+_coupon_state_lock = threading.Lock()
+_price_watch_running_since = None
+_sales_watch_running_since = None
+
+
+def load_coupon_state():
+    """쿠폰 기록(쿠폰 낼 때 적는다) — 없거나 못 읽으면 빈 상태."""
+    try:
+        if HAS_GCS:
+            blob = storage.Client().bucket(GCS_BUCKET_NAME).blob(COUPON_STATE_PATH)
+            if not blob.exists():
+                return price_watch.empty_state()
+            return price_watch.norm_state(json.loads(blob.download_as_text()))
+        if os.path.exists(_COUPON_STATE_LOCAL):
+            with open(_COUPON_STATE_LOCAL, 'r', encoding='utf-8') as f:
+                return price_watch.norm_state(json.load(f))
+    except Exception as e:
+        print(f"[WATCH] 쿠폰 기록 읽기 실패: {e}")
+    return price_watch.empty_state()
+
+
+def _trim_state(s):
+    """오래된 칸 정리 — 끝난 쿠폰·하루 지난 표시."""
+    now = get_kst_now()
+    day = timedelta(days=1)
+    for key in ('coupons',):
+        for vid in list(s[key].keys()):
+            end = price_watch.parse_iso((s[key][vid] or {}).get('end_at'))
+            if end and now - end > day:
+                s[key].pop(vid, None)
+    for key in ('alerts', 'own_price_change'):
+        for k in list(s[key].keys()):
+            t = price_watch.parse_iso(s[key][k])
+            if t and now - t > timedelta(days=3):
+                s[key].pop(k, None)
+    for vid in list(s['actions'].keys()):
+        s['actions'][vid] = [a for a in (s['actions'][vid] or [])
+                             if price_watch.parse_iso(a) and now - price_watch.parse_iso(a) < day]
+        if not s['actions'][vid]:
+            s['actions'].pop(vid, None)
+    return s
+
+
+def update_coupon_state(fn):
+    """읽고-고치고-쓰기. GCS 세대 번호로 동시 쓰기를 막는다(5번까지 다시)."""
+    with _coupon_state_lock:
+        if not HAS_GCS:
+            s = fn(load_coupon_state())
+            s = _trim_state(price_watch.norm_state(s))
+            with open(_COUPON_STATE_LOCAL, 'w', encoding='utf-8') as f:
+                json.dump(s, f, ensure_ascii=False, indent=1)
+            return s
+        bucket = storage.Client().bucket(GCS_BUCKET_NAME)
+        last_err = None
+        for _ in range(5):
+            blob = bucket.blob(COUPON_STATE_PATH)
+            try:
+                blob.reload()
+                gen = blob.generation
+                cur = json.loads(blob.download_as_text(if_generation_match=gen))
+            except Exception as e:
+                if 'Not Found' in str(e) or '404' in str(e):
+                    gen, cur = 0, price_watch.empty_state()
+                else:
+                    last_err = e
+                    time_module.sleep(0.5)
+                    continue
+            s = _trim_state(price_watch.norm_state(fn(price_watch.norm_state(cur))))
+            try:
+                blob.upload_from_string(json.dumps(s, ensure_ascii=False, indent=1),
+                                        content_type='application/json', if_generation_match=gen)
+                return s
+            except Exception as e:
+                last_err = e
+                time_module.sleep(0.3)
+        raise RuntimeError(f"쿠폰 기록 저장 5회 실패: {last_err}")
+
+
+def _mark_own_price_change(vendor_item_id):
+    """우리 엔진이 판매가·정가를 바꾼 시각(판매가 변경 알림에서 뺀다). 실패해도 본 작업은 계속."""
+    try:
+        at = price_watch.iso(get_kst_now())
+
+        def _m(s):
+            s['own_price_change'][str(vendor_item_id)] = at
+            return s
+        update_coupon_state(_m)
+    except Exception as e:
+        print(f"[WATCH] 우리 가격 변경 표시 실패(비차단): {e}")
+
+
+def _lock_floor(group_key, product_key, product):
+    lock = (PRICE_LOCKS.get(group_key) or {}).get('loss_floor') or {}
+    v = lock.get(product_key)
+    return int(v) if v else (int(product.get('min_price') or 0) or None)
+
+
+def _paid_floor(group_key, product_key, product):
+    """판매 급증 감시의 「하한 아래 결제」 선. 잠금 하한이 있으면 그것, 없으면 최저가의 80%
+    (손님이 내려받는 고정 쿠폰까지 뺀 결제가라 최저가 그대로 쓰면 평소 주문도 걸린다)."""
+    lock = (PRICE_LOCKS.get(group_key) or {}).get('loss_floor') or {}
+    if lock.get(product_key):
+        return int(lock[product_key])
+    mp = int(product.get('min_price') or 0)
+    return int(mp * 0.8) if mp else None
+
+
+class _WatchDeps:
+    def __init__(self):
+        self.mem_busy = set(_GROUP_BUSY_MEM)
+        if _auto_check_running_since is not None:
+            # 정기 회차가 도는 중이면 아직 차례가 안 온 그룹도 곧 쿠폰을 끊고 새로 낸다 → 전부 건너뜀
+            self.mem_busy |= set((load_config() or {}).get('product_groups', {}).keys())
+        self._apis = {}
+
+    def now(self):
+        return get_kst_now()
+
+    def load_config(self):
+        return load_config()
+
+    def api_for(self, group):
+        acct = group.get('account') or 'nova'
+        if acct not in self._apis:
+            self._apis[acct] = CoupangAPI.for_group(load_config(), group)
+        return self._apis[acct]
+
+    def load_state(self):
+        return load_coupon_state()
+
+    def update_state(self, fn):
+        return update_coupon_state(fn)
+
+    def notify(self, title, body):
+        send_jandi_notification(title, body, "red", force=True)
+
+    def sleep(self, sec):
+        time_module.sleep(sec)
+
+    def lock_floor(self, gk, pk, p):
+        return _lock_floor(gk, pk, p)
+
+    def paid_floor(self, gk, pk, p):
+        return _paid_floor(gk, pk, p)
+
+    def contract_for(self, group):
+        return resolve_contract_id(load_config(), group)
+
+    def reissue_guard(self, gk, pk, p, target, sale):
+        """다시 낼 쿠폰이 정기 회차와 같은 안전장치를 통과하는지."""
+        config = load_config()
+        g = config.get('product_groups', {}).get(gk, {})
+        mult = price_watch.multiplier_of(pk, p)
+        be = get_be_floor_status(g, pk, mult)
+        if not be.get('ok'):
+            return False, f"손익바닥 무효({be.get('reason')})"
+        floor = compute_effective_floor(p.get('min_price') or 0, be['be_floor'],
+                                        resolve_min_margin_krw(g)['value'], mult)
+        if not check_floor_guard(target, floor):
+            return False, "목표가가 바닥선 아래"
+        if not check_drop_guard(target, p.get('max_price'), p.get('current_price')):
+            return False, "급락 가드"
+        lf = _lock_floor(gk, pk, p)
+        if lf and target < lf:
+            return False, "잠금 하한 아래"
+        if not resolve_contract_id(config, g):
+            return False, "계약 ID 없음"
+        return True, ""
+
+
+def _append_watch_log(entry, path=PRICE_WATCH_LOG_PATH, keep=150):
+    if not HAS_GCS:
+        return
+    try:
+        log = load_from_gcs(path) or []
+        log.append(entry)
+        save_to_gcs(log[-keep:], path)
+    except Exception as e:
+        print(f"[WATCH] 기록 저장 실패: {e}")
+
+
+def _run_price_watch_job():
+    global _price_watch_running_since
+    try:
+        out = price_watch.run_price_watch(_WatchDeps(), dry=False)
+        s = out['summary']
+        print(f"[PRICE_WATCH] {json.dumps(s, ensure_ascii=False)}")
+        _append_watch_log({"summary": s, "acted": [r for r in out['rows']
+                                                    if r.get('action') not in (None, 'none', '')]})
+    except Exception as e:
+        print(f"[PRICE_WATCH] 오류: {e}")
+        log_action("PRICE_WATCH_ERROR", str(e))
+    finally:
+        _price_watch_running_since = None
+
+
+@app.route('/api/price-watch', methods=['GET', 'POST'])
+def api_price_watch():
+    """5분 감시. ?dry=1 = 판정표만(쿠폰·알림 손대지 않음). 아니면 뒤에서 돌고 바로 돌려준다."""
+    global _price_watch_running_since
+    dry = request.args.get('dry') in ('1', 'true', 'yes')
+    if dry:
+        out = price_watch.run_price_watch(_WatchDeps(), dry=True)
+        return jsonify(out)
+    if _price_watch_running_since and time_module.time() - _price_watch_running_since < 240:
+        return jsonify({"started": False, "reason": "이전 감시가 아직 도는 중"})
+    _price_watch_running_since = time_module.time()
+    threading.Thread(target=_run_price_watch_job, daemon=True).start()
+    return jsonify({"started": True})
+
+
+@app.route('/api/price-watch/log', methods=['GET'])
+def api_price_watch_log():
+    n = int(request.args.get('n', 12))
+    which = request.args.get('kind', 'price')
+    path = SALES_WATCH_LOG_PATH if which == 'sales' else PRICE_WATCH_LOG_PATH
+    return jsonify((load_from_gcs(path) or [])[-n:])
+
+
+# ---- 판매 급증 감시 (10분) ----
+SALES_WATCH_LOG_PATH = 'sales_watch_log.json'
+SALES_ACCOUNTS = ('nova', 'tera', 'arta')
+
+
+def _sales_api(config, acct):
+    return CoupangAPI(config, account=None if acct == 'nova' else acct)
+
+
+def _fetch_sheet_orders(api, date_from, date_to, statuses):
+    out = []
+    path = f"/v2/providers/openapi/apis/api/v4/vendors/{api.vendor_id}/ordersheets"
+    for st in statuses:
+        token = ''
+        for _ in range(40):
+            q = f"createdAtFrom={date_from}&createdAtTo={date_to}&status={st}&maxPerPage=50"
+            if token:
+                q += f"&nextToken={token}"
+            r = api._request("GET", path, q)
+            if not r.get('success'):
+                raise RuntimeError(f"ordersheets {st} {r.get('error')}")
+            d = r.get('data') or {}
+            out.extend(d.get('data') or [])
+            token = d.get('nextToken') or ''
+            if not token or token == '0':
+                break
+            time_module.sleep(0.2)
+    return out
+
+
+def _fetch_rg_orders(api, date_from, date_to):
+    out = []
+    path = f"/v2/providers/rg_open_api/apis/api/v1/vendors/{api.vendor_id}/rg/orders"
+    token = ''
+    for _ in range(60):
+        q = f"paidDateFrom={date_from}&paidDateTo={date_to}" + (f"&nextToken={token}" if token else '')
+        r = api._request("GET", path, q)
+        if not r.get('success'):
+            raise RuntimeError(f"rg/orders {r.get('error')}")
+        d = r.get('data') or {}
+        out.extend(d.get('data') or [])
+        token = d.get('nextToken') or ''
+        if not token:
+            break
+        time_module.sleep(0.2)
+    return out
+
+
+def _collect_order_lines(days_back, statuses, samples=None):
+    """세 계정 주문(일반 + 로켓그로스) → [(vid, at, units, paid)] · 계정별 오류."""
+    config = load_config()
+    now = get_kst_now()
+    d0 = (now - timedelta(days=days_back)).date()
+    lines, errors = [], {}
+    for acct in SALES_ACCOUNTS:
+        try:
+            api = _sales_api(config, acct)
+        except Exception as e:
+            errors[acct] = f"계정 없음: {e}"
+            continue
+        try:
+            for o in _fetch_sheet_orders(api, d0.isoformat(), now.date().isoformat(), statuses):
+                lines.extend(price_watch.order_lines(o, 'sheet'))
+                if samples is not None and f"{acct}:sheet" not in samples and o.get('orderItems'):
+                    samples[f"{acct}:sheet"] = {"order_keys": sorted(o.keys()),
+                                                "item_keys": sorted(o['orderItems'][0].keys())}
+        except Exception as e:
+            errors[f"{acct}:sheet"] = str(e)[:200]
+        try:
+            for o in _fetch_rg_orders(api, d0.strftime('%Y%m%d'), now.strftime('%Y%m%d')):
+                lines.extend(price_watch.order_lines(o, 'rg'))
+                if samples is not None and f"{acct}:rg" not in samples and o.get('orderItems'):
+                    samples[f"{acct}:rg"] = {"order_keys": sorted(o.keys()),
+                                             "item_keys": sorted(o['orderItems'][0].keys())}
+        except Exception as e:
+            errors[f"{acct}:rg"] = str(e)[:200]
+    return lines, errors
+
+
+def _sales_baseline():
+    """14일 시간당 평균의 바탕(옵션별 주문 건수). 하루 한 번 다시 만든다."""
+    b = load_from_gcs(SALES_BASELINE_PATH) if HAS_GCS else None
+    built = price_watch.parse_iso((b or {}).get('built_at'))
+    if b and built and get_kst_now() - built < timedelta(hours=24):
+        return b
+    now = get_kst_now()
+    days = price_watch.SPIKE_BASELINE_DAYS
+    lines, errors = _collect_order_lines(days, ["ACCEPT", "INSTRUCT", "DEPARTURE", "DELIVERING", "FINAL_DELIVERY"])
+    start = now - timedelta(days=days)
+    counts = {}
+    for vid, at, units, paid in lines:
+        if at and start <= at < now - timedelta(hours=1):
+            counts[vid] = counts.get(vid, 0) + 1
+    b = {"built_at": price_watch.iso(now), "hours": days * 24 - 1, "counts": counts, "errors": errors}
+    if HAS_GCS:
+        save_to_gcs(b, SALES_BASELINE_PATH)
+    return b
+
+
+def _run_sales_watch(dry=False):
+    now = get_kst_now()
+    samples = {} if dry else None
+    lines, errors = _collect_order_lines(1, ["ACCEPT", "INSTRUCT"], samples)
+    seen, recent = set(), []
+    for ln in lines:
+        vid, at, units, paid = ln
+        if at and now - at <= timedelta(hours=1):
+            recent.append(ln)
+    base = _sales_baseline()
+    out = price_watch.run_sales_watch(_WatchDeps(), recent, base, dry=dry)
+    out['errors'] = errors
+    out['baseline_built_at'] = base.get('built_at')
+    if dry:
+        out['samples'] = samples
+    return out
+
+
+def _run_sales_watch_job():
+    global _sales_watch_running_since
+    try:
+        out = _run_sales_watch(dry=False)
+        print(f"[SALES_WATCH] 1시간 {out['orders_1h']}건 · 걸림 {len(out['flagged'])} · 오류 {list(out['errors'])}")
+        _append_watch_log({k: out[k] for k in ('checked_at', 'orders_1h', 'paid_price_known', 'flagged',
+                                               'price_check', 'errors')}, SALES_WATCH_LOG_PATH)
+    except Exception as e:
+        print(f"[SALES_WATCH] 오류: {e}")
+        log_action("SALES_WATCH_ERROR", str(e))
+    finally:
+        _sales_watch_running_since = None
+
+
+@app.route('/api/sales-watch', methods=['GET', 'POST'])
+def api_sales_watch():
+    """판매 급증 감시. ?dry=1 = 판정만(+주문 칸 이름 견본)."""
+    global _sales_watch_running_since
+    if request.args.get('dry') in ('1', 'true', 'yes'):
+        return jsonify(_run_sales_watch(dry=True))
+    if _sales_watch_running_since and time_module.time() - _sales_watch_running_since < 540:
+        return jsonify({"started": False, "reason": "이전 감시가 아직 도는 중"})
+    _sales_watch_running_since = time_module.time()
+    threading.Thread(target=_run_sales_watch_job, daemon=True).start()
+    return jsonify({"started": True})
 
 
 # ==================== [2026-07-27 임시] 멜라더블 팩트필드 집행용 admin 엔드포인트 ====================

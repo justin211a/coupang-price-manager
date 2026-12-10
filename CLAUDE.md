@@ -15,12 +15,20 @@
 - 고정 IP: 34.22.68.152 (Coupang WING 등록)
 
 ## 테스트
-- 라이브 API 없이 도는 단위 테스트: `test_add_items_retry.py` · `test_verify_coupon_accounts.py` · `test_protected_coupons.py` · `test_status.py` · `test_price_lock.py`
+- 라이브 API 없이 도는 단위 테스트: `test_add_items_retry.py` · `test_verify_coupon_accounts.py` · `test_protected_coupons.py` · `test_status.py` · `test_price_lock.py` · `test_price_watch.py` · `test_price_watch_server.py`
 
 ## 🔒 가격 잠금 (PRICE_LOCKS, 대표 2026-10-05)
 - 칼슘젤리(`calciumjelly_arta`)는 재고 소진 때문에 **판매량 우선·손해 금지**. `save_config` 가 사람 편집의 최고가 인상·손익분기 아래 설정을 409 로 거부한다.
 - 같은 표가 tds-portal `py/coupang_commerce/kr3_price_target.py` `PRICE_LOCKS` 에도 있다 — **두 곳을 같이 고친다.** 쿠팡 물류 할인이 끝나 손익분기가 오르면 `loss_floor` 를 두 곳 모두 갱신한다.
 - 실행: `PYTHONUTF8=1 python <파일>` — `requirements.txt` 가 설치된 환경 필요(flask 등). 전역에 없으면 임시 venv 를 만든다.
+
+## 🚨 가격 사고 차단 장치 (5분 감시, 대표 2026-12-10 · 요청 #1210-ebac04)
+- 배경: 12-07 칼슘젤리 1팩이 3,390원에 238개(목표 9,900). 쿠폰이 걸린 사이 쿠팡 자동가격조정이 판매가를 내렸는데 엔진은 4시간마다만 판매가를 읽었다.
+- `price_watch.py`(판정·조치, 순수 함수) + `server.py` 끝 블록(저장소·주소). 할 수 있는 일은 **그 옵션 쿠폰 끊고 같은 목표가로 다시 내기 + 알림** 뿐 — 목표가·판매가·하한은 절대 안 바꾼다.
+- `/api/price-watch`(5분, 스케줄러 `coupang-price-watch`): 판매가 − 우리 쿠폰(`coupon_state.json`)이 목표보다 3% 넘게 낮으면 10초 뒤 다시 읽어 확정 → 끊고 다시 냄. 한 회차 3개 초과 = 알림만 · 옵션당 30분 2번 · 발행 중 그룹 건너뜀 · 못 읽으면 건너뛰고 30분 뒤 알림 · `?dry=1` 판정표.
+- 쿠폰 낼 때: 쿠폰이 붙은 뒤 판매가를 한 번 더 읽어 바뀌었으면 끊고 다시 계산. 판매가가 지난 회차와 다르면 알림(우리 `update_price` 변경은 뺀다).
+- `/api/sales-watch`(10분, `coupang-sales-watch`): 세 계정 주문(로켓그로스 포함) 최근 1시간 ≥10건이고 14일 시간당 평균의 10배 → 가격 확인·알림.
+- 끄기 = `gcloud scheduler jobs pause coupang-price-watch coupang-sales-watch --location asia-northeast3`. 기록 = `GET /api/price-watch/log?n=12`(`&kind=sales`).
 
 ## 배포
 1. 코드 수정 & 테스트(위 4종 전부 통과)

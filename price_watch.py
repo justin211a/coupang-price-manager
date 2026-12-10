@@ -20,6 +20,8 @@ GCS coupon_state.json 에 vid·쿠폰 번호·할인액·낼 때의 판매가·�
 """
 from datetime import datetime, timedelta, timezone
 
+import coupon_sure
+
 KST = timezone(timedelta(hours=9))
 
 DEVIATION_RATIO = 0.03          # 목표가보다 3% 넘게 낮으면 이탈
@@ -342,17 +344,26 @@ def fix_option(deps, config, r, state, now):
     out = {"cancelled": False, "reissued": False, "new_entry": None}
     lost = f"{won(r['effective'])}원에 팔릴 뻔"
 
-    cr = {}
-    try:
-        cr = api.cancel_coupon(old.get('coupon_id')) if old.get('coupon_id') else {"success": False, "error": "쿠폰 번호 없음"}
-    except Exception as e:
-        cr = {"success": False, "error": str(e)}
-    if not cr.get('success'):
-        out['error'] = f"쿠폰 끊기 실패: {cr.get('error')}"
-        out['alert'] = (f"🚨 {r['name']} {lost} — 쿠폰 끊기 실패, 직접 확인 필요",
-                        f"판매가 {won(sale)} − 쿠폰 {won(r['coupon'])} = {won(r['effective'])}원 (목표 {won(target)})\n"
-                        f"쿠폰 {old.get('coupon_id')} 를 끊지 못했습니다: {str(cr.get('error'))[:120]}")
-        return out
+    # 기록한 번호가 아니라 지금 이 옵션에 「실제로 붙은」 쿠폰을 끊는다(12-10 16:52: 기록 ≠ 실제였다).
+    # 조회가 안 되면(가짜 api·쿠팡 오류) 기록한 번호로.
+    patterns = g.get('protected_coupon_patterns') or []
+    act = coupon_sure.attached_for(api, vid, g.get('coupon_name') or f"{g.get('name', '')} 할인쿠폰")
+    if act is None:
+        targets = [old.get('coupon_id')] if old.get('coupon_id') else []
+    else:
+        targets = [c['coupon_id'] for c in act if not coupon_sure.untouchable(c['name'], patterns)]
+        if old.get('coupon_id') and targets != [old.get('coupon_id')]:
+            out['record_mismatch'] = {"recorded": old.get('coupon_id'), "actual": targets}
+    if act is None and not targets:
+        targets = [None]
+    for cid in targets:
+        ok_, err = coupon_sure.cancel_sure(api, cid, sleep=deps.sleep)
+        if not ok_:
+            out['error'] = f"쿠폰 끊기 실패: {err}"
+            out['alert'] = (f"🚨 {r['name']} {lost} — 쿠폰 끊기 실패, 직접 확인 필요",
+                            f"판매가 {won(sale)} − 쿠폰 {won(r['coupon'])} = {won(r['effective'])}원 (목표 {won(target)})\n"
+                            f"쿠폰 {cid} 를 끊지 못했습니다(다시 보내고 조회까지 함): {str(err)[:120]}")
+            return out
     out['cancelled'] = True
 
     discount = sale - target
@@ -379,7 +390,7 @@ def fix_option(deps, config, r, state, now):
             # 상품 연결만 실패한 쿠폰이 남아 있으면 끊어 둔다(남은 쿠폰이 나중에 붙어 이중 할인되지 않게).
             if res.get('coupon_id'):
                 try:
-                    api.cancel_coupon(res['coupon_id'])
+                    coupon_sure.cancel_sure(api, res['coupon_id'], sleep=deps.sleep)
                 except Exception:
                     pass
             why = f"다시 내기 실패: {str(res.get('error') or res.get('items_add_error') or '상품 연결 실패')[:100]}"

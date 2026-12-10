@@ -23,6 +23,7 @@ import functools
 import re
 from datetime import datetime, timedelta, timezone
 import price_watch  # 2026-12-10 가격 사고 차단 장치(5분 감시) — 판정·조치 로직
+import coupon_sure  # 2026-12-10 쿠폰 끊기·연결을 조회로 확인(#1210-9010b1)
 from flask import Flask, jsonify, request, send_from_directory, Response, redirect, session, make_response
 
 # 크롤링
@@ -1252,6 +1253,16 @@ class CoupangAPI:
         query = f"status={status}&page={page}&size={size}&sort=desc"
         return self._request("GET", path, query)
     
+    def get_coupon_items(self, coupon_id, page=0, size=50):
+        """쿠폰에 붙은 옵션 목록 — 쪽 번호 0 부터(12-10 실측)."""
+        path = f"/v2/providers/fms/apis/api/v1/vendors/{self.vendor_id}/coupons/{coupon_id}/items"
+        return self._request("GET", path, f"status=APPLIED&page={page}&size={size}&sort=desc")
+
+    def get_coupon_status(self, coupon_id):
+        """쿠폰 단건 상태 — data.data.content 가 dict(status: APPLIED·EXPIRED…)."""
+        path = f"/v2/providers/fms/apis/api/v2/vendors/{self.vendor_id}/coupon"
+        return self._request("GET", path, f"couponId={coupon_id}")
+
     def get_coupon_by_vendor_item(self, coupon_id, vendor_item_id):
         """특정 상품의 쿠폰 상세 조회"""
         path = f"/v2/providers/fms/apis/api/v1/vendors/{self.vendor_id}/coupons/{coupon_id}/items/{vendor_item_id}"
@@ -1449,7 +1460,8 @@ class CoupangAPI:
                             else:
                                 # 자동 쿠폰 → 파기 후 재시도
                                 print(f"[COUPON] Cancelling conflict coupon {conflict_coupon_id}...")
-                                cancel_r = self.cancel_coupon(conflict_coupon_id)
+                                _ok, _err = coupon_sure.cancel_sure(self, conflict_coupon_id)
+                                cancel_r = {"success": _ok, "error": _err}
                                 if cancel_r.get('success'):
                                     print(f"[COUPON] Conflict coupon cancelled. Retrying add_items...")
                                     time_module.sleep(2)
@@ -1457,7 +1469,9 @@ class CoupangAPI:
                                     print(f"[COUPON] Retry result: {retry_result}")
                                     
                                     retry_failed = retry_result.get('failed_items', [])
-                                    if retry_result.get('item_add_confirmed') or (not retry_failed):
+                                    if retry_result.get('item_add_confirmed') or (
+                                            not retry_failed and retry_result.get('success')
+                                            and self._linked_after_request(coupon_id, vendor_item_ids_list)):
                                         result['items_added'] = True
                                         result['conflict_resolved'] = conflict_coupon_id
                                     else:
@@ -1470,8 +1484,17 @@ class CoupangAPI:
                         else:
                             result['items_added'] = False
                             result['items_add_error'] = add_result
-            elif add_result.get('item_add_confirmed') or add_result.get('success', False):
+            elif add_result.get('item_add_confirmed'):
                 result['items_added'] = True
+            elif add_result.get('success', False):
+                # 5번 내내 REQUESTED(처리 중) — 성공으로 적지 않는다(12-10 16:52: 실제 연결 0 인데 성공으로 적음).
+                # 쿠폰의 옵션 목록에 보이면 연결, 아니면 실패.
+                if self._linked_after_request(coupon_id, vendor_item_ids_list):
+                    result['items_added'] = True
+                else:
+                    result['items_added'] = False
+                    result['items_add_error'] = {"error": "상품 연결이 REQUESTED 로 끝남 — 옵션 목록에 안 보임",
+                                                 "add_result": add_result}
             else:
                 result['items_added'] = False
                 result['items_add_error'] = add_result
@@ -1491,6 +1514,14 @@ class CoupangAPI:
         result['requested_id'] = requested_id
         return result
     
+    def _linked_after_request(self, coupon_id, vendor_item_ids):
+        """연결 요청이 DONE 을 못 받았을 때 — 쿠폰의 옵션 목록에 실제로 보이나(조회 못 하면 False)."""
+        try:
+            return coupon_sure.linked(self, coupon_id, vendor_item_ids) is True
+        except Exception as e:
+            print(f"[COUPON] 연결 확인 조회 실패: {e}")
+            return False
+
     def _is_fixed_coupon(self, coupon_id):
         """고정 쿠폰 여부 확인
         
@@ -3629,21 +3660,25 @@ def cleanup_group_coupons(api, group_name, coupon_name, fixed_keywords=None, pro
     cancelled = []
     blocked = []
     protected = []
-    
-    coupons_result = api.get_coupons("APPLIED")
-    if not coupons_result.get('success'):
-        return {'cancelled': cancelled, 'blocked': blocked}
-    
-    coupon_data = coupons_result.get('data', {})
-    if isinstance(coupon_data, dict):
-        inner = coupon_data.get('data', {})
-        if isinstance(inner, dict):
-            coupon_list = inner.get('content', [])
-        else:
-            coupon_list = []
-    else:
-        coupon_list = []
-    
+    failed = []
+    to_cancel = []
+
+    # 활성 쿠폰 목록은 쪽 번호 1 부터 — 50개 넘으면 다음 쪽까지 본다(12-10)
+    coupon_list = []
+    for _page in range(1, 11):
+        coupons_result = api.get_coupons("APPLIED", page=_page, size=50)
+        if not coupons_result.get('success'):
+            if _page == 1:
+                return {'cancelled': cancelled, 'blocked': blocked, 'failed': failed}
+            break
+        coupon_data = coupons_result.get('data', {})
+        inner = coupon_data.get('data', {}) if isinstance(coupon_data, dict) else {}
+        if not isinstance(inner, dict):
+            break
+        coupon_list.extend(inner.get('content', []) or [])
+        if _page >= int((inner.get('pagination') or {}).get('totalPages') or 1):
+            break
+
     for coupon in coupon_list:
         coupon_id = coupon.get('couponId')
         promo_name = coupon.get('promotionName', '')
@@ -3678,15 +3713,22 @@ def cleanup_group_coupons(api, group_name, coupon_name, fixed_keywords=None, pro
             blocked.append({'coupon_id': coupon_id, 'name': promo_name})
             continue
         
-        # 파기
         print(f"[CLEANUP] Cancelling: {promo_name} (ID: {coupon_id})")
-        cancel_result = api.cancel_coupon(coupon_id)
-        if cancel_result.get('success'):
-            cancelled.append({'coupon_id': coupon_id, 'name': promo_name})
-        else:
-            print(f"[CLEANUP] Failed to cancel {coupon_id}: {cancel_result}")
+        to_cancel.append({'coupon_id': coupon_id, 'name': promo_name,
+                          'discount': int(float(coupon.get('discount') or 0)), 'end_at': coupon.get('endAt')})
 
-    return {'cancelled': cancelled, 'blocked': blocked, 'protected': protected}
+    # 파기 — 실패·시간초과면 다시 보내고, 끊긴 걸 상태 조회로 확인한 것만 「끊김」(12-10 16:52 빈틈)
+    if to_cancel:
+        res = coupon_sure.cancel_many_sure(api, [c['coupon_id'] for c in to_cancel])
+        for c in to_cancel:
+            ok, err = res.get(c['coupon_id'], (False, '결과 없음'))
+            if ok:
+                cancelled.append({'coupon_id': c['coupon_id'], 'name': c['name']})
+            else:
+                print(f"[CLEANUP] Failed to cancel {c['coupon_id']}: {err}")
+                failed.append(dict(c, error=err))
+
+    return {'cancelled': cancelled, 'blocked': blocked, 'protected': protected, 'failed': failed}
 
 
 @app.route('/api/product-groups/<group_key>/cleanup-coupons', methods=['POST'])
@@ -3738,13 +3780,146 @@ def apply_group_prices(group_key):
 _GROUP_BUSY_MEM = set()  # 지금 쿠폰을 끊고 새로 내는 중인 그룹(5분 감시가 건너뜀)
 
 
+def _kst_iso_from_coupang(s, fallback_hours=4):
+    """쿠팡 「2026-12-10 22:00:00」(KST) → iso. 못 읽으면 지금 + fallback_hours."""
+    try:
+        dt = datetime.strptime(str(s)[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=price_watch.KST)
+    except Exception:
+        dt = get_kst_now() + timedelta(hours=float(fallback_hours or 4))
+    return price_watch.iso(dt)
+
+
+def _keep_failed_cancels(api, group_key, group, failed, ctx):
+    """옛 쿠폰 끊기가 끝까지 실패한 옵션: 새 쿠폰을 내지 않고(이중 쿠폰·엉뚱한 기록 방지) 옛 번호·금액을 기록에 둔다.
+    반환 {vid: 옛 쿠폰 번호}."""
+    skip = {}
+    prods = {str(p['vendor_item_id']): (pk, p) for pk, p in (group.get('products') or {}).items()
+             if isinstance(p, dict) and p.get('vendor_item_id')}
+    for c in failed:
+        cid = c['coupon_id']
+        vids = coupon_sure.coupon_items(api, cid)
+        if vids is None:     # 옵션 목록을 못 읽으면 이름의 「N병」으로 옵션을 찾는다
+            mult = coupon_sure.multiplier_in(c.get('name'))
+            vids = {vid for vid, (pk, p) in prods.items()
+                    if mult and price_watch.multiplier_of(pk, p) == mult}
+        for vid in vids:
+            if vid not in prods:
+                continue
+            pk = prods[vid][0]
+            prev = (ctx["prev_state"]["coupons"].get(vid) or {})
+            if prev.get('coupon_id') and int(prev['coupon_id']) == int(cid):
+                entry = dict(prev)
+            else:
+                entry = {"group": group_key, "product": pk, "account": group.get('account') or 'nova',
+                         "coupon_id": cid, "discount": int(c.get('discount') or 0),
+                         "sale_at_issue": prev.get('sale_at_issue'), "target": prev.get('target'),
+                         "issued_at": prev.get('issued_at') or price_watch.iso(get_kst_now()),
+                         "end_at": _kst_iso_from_coupang(c.get('end_at'), group.get('discount_hours', 4))}
+            entry["by"] = "kept"
+            ctx["entries"][vid] = entry
+            skip[vid] = cid
+            print(f"[APPLY][KEEP] {group_key}/{pk}: 옛 쿠폰 {cid} 끊기 실패({c.get('error')}) → 새 쿠폰 안 냄·옛 기록 유지")
+    return skip
+
+
+def _reconcile_group(group_key, group, api, ctx, contract_id):
+    """회차 끝 대조: 쿠폰을 낸 옵션마다 「기록한 쿠폰 = 실제 붙은 쿠폰」인지 본다.
+    다르면 기록을 실제로 고치고, 있어야 할 쿠폰이 안 붙었으면 한 번 더 낸다. 그것도 실패하면 알림 한 줄."""
+    t0 = time_module.time()
+    rep_ = {"checked": 0, "fixed": 0, "reissued": 0, "failed": 0, "mismatch": [], "seconds": 0}
+    coupon_name = group.get('coupon_name') or f"{group.get('name', '')} 할인쿠폰"
+    patterns = group.get('protected_coupon_patterns') or []
+    hours = group.get('discount_hours', 4)
+    amap = coupon_sure.attached_map(api, coupon_name)
+    if amap is None:
+        rep_["error"] = "쿠폰 조회 실패 — 대조 건너뜀"
+        print(f"[RECONCILE] {group_key}: {rep_['error']}")
+        return rep_
+    entries = ctx["entries"]
+    wanted = ctx.get("wanted") or {}
+    for pk, p in (group.get('products') or {}).items():
+        if not isinstance(p, dict) or not p.get('vendor_item_id'):
+            continue
+        vid = str(p['vendor_item_id'])
+        rep_["checked"] += 1
+        rec = entries.get(vid)
+        rec_cid = int(rec['coupon_id']) if rec and rec.get('coupon_id') else None
+        act = amap.get(vid) or []
+        if any(coupon_sure.untouchable(a['name'], patterns) for a in act):
+            continue     # 증량판·수동 특가 쿠폰이 붙어 있으면 손대지 않는다
+        if act:
+            a = act[0]
+            if len(act) > 1:
+                print(f"[RECONCILE] {group_key}/{pk}: 쿠폰 {len(act)}개가 붙어 있음 {[x['coupon_id'] for x in act]}")
+            if rec_cid != a['coupon_id']:
+                rep_["fixed"] += 1
+                rep_["mismatch"].append(f"{pk}:{rec_cid}→{a['coupon_id']}")
+                base = dict(rec) if rec else {}
+                w = wanted.get(vid) or {}
+                entries[vid] = {"group": group_key, "product": pk, "account": group.get('account') or 'nova',
+                                "coupon_id": a['coupon_id'], "discount": int(a['discount']),
+                                "sale_at_issue": base.get('sale_at_issue') or w.get('sale'),
+                                "target": base.get('target') or w.get('target'),
+                                "issued_at": base.get('issued_at') or price_watch.iso(get_kst_now()),
+                                "end_at": _kst_iso_from_coupang(a.get('end_at'), hours), "by": "reconcile"}
+            continue
+        if rec_cid:
+            rep_["fixed"] += 1
+            rep_["mismatch"].append(f"{pk}:{rec_cid}→없음")
+            entries.pop(vid, None)
+        w = wanted.get(vid)
+        if not w or int(w.get('discount') or 0) <= 0:
+            continue
+        try:
+            r = api.create_instant_coupon(
+                vendor_item_ids=[int(vid)], discount_amount=int(w['discount']), contract_id=contract_id,
+                hours=hours, title=f"{coupon_name} {w['multiplier']}병 {int(w['discount']):,}원",
+                protected_patterns=patterns)
+        except Exception as e:
+            r = {"success": False, "error": str(e)}
+        if r.get('success') and r.get('items_added') and r.get('coupon_id'):
+            e2 = _issue_entry(group_key, group, pk, r['coupon_id'], w['discount'], w['sale'], w['target'], hours)
+            e2["by"] = "reconcile"
+            entries[vid] = e2
+            rep_["reissued"] += 1
+        else:
+            if r.get('coupon_id'):
+                coupon_sure.cancel_sure(api, r['coupon_id'])
+            rep_["failed"] += 1
+            ctx.setdefault("link_alerts", []).append(
+                f"{p.get('name', pk)}: 쿠폰이 안 붙어 한 번 더 냈는데도 실패 — 지금 {int(w['sale']):,}원(쿠폰 없음)")
+    rep_["seconds"] = round(time_module.time() - t0, 1)
+    print(f"[RECONCILE] {group_key}: 옵션 {rep_['checked']}개 · 기록 고침 {rep_['fixed']} · 다시 냄 {rep_['reissued']}"
+          f" · 실패 {rep_['failed']} · {rep_['seconds']}초 {rep_['mismatch']}")
+    return rep_
+
+
+def _reconcile_safe(group_key, ctx):
+    try:
+        config = load_config() or {}
+        group = (config.get('product_groups') or {}).get(group_key) or {}
+        if not group.get('products'):
+            return None
+        api = CoupangAPI.for_group(config, group)
+        rep_ = _reconcile_group(group_key, group, api, ctx, resolve_contract_id(config, group))
+        ctx["reconcile"] = rep_
+        if rep_.get("fixed") or rep_.get("failed") or rep_.get("error"):
+            log_action("COUPON_RECONCILE", f"쿠폰 대조: {group_key} 기록 고침 {rep_.get('fixed', 0)} · "
+                       f"다시 냄 {rep_.get('reissued', 0)} · 실패 {rep_.get('failed', 0)} · {rep_.get('seconds')}초", rep_)
+        return rep_
+    except Exception as e:
+        print(f"[RECONCILE] {group_key}: 대조 실패(비차단): {e}")
+        return None
+
+
 def _apply_group_prices_core(group_key, silent_jandi=False):
     """제품 그룹 쿠폰 발행 — 가격 감시(price_watch)용 앞뒤 처리를 감싼다 (2026-12-10).
     · 도는 동안 그룹에 「발행 중」 표시(메모리 + coupon_state.json busy) → 5분 감시가 이 그룹을 건너뛴다
       (기존 쿠폰을 다 끊고 새로 내는 사이라 쿠폰이 잠깐 빈다).
     · 끝나면 이 그룹의 쿠폰 기록을 새로 낸 것으로 바꾼다(끊긴 쿠폰 번호가 남아 헛조치하지 않게).
     · 쿠폰 낼 때 판매가가 지난 회차와 다르면 알림 한 번."""
-    ctx = {"entries": {}, "cleaned": False, "alerts": [], "sale_seen": {}, "prev_state": price_watch.empty_state()}
+    ctx = {"entries": {}, "cleaned": False, "alerts": [], "sale_seen": {}, "prev_state": price_watch.empty_state(),
+           "wanted": {}, "link_alerts": []}
     _GROUP_BUSY_MEM.add(group_key)
     try:
         ctx["prev_state"] = price_watch.norm_state(load_coupon_state())
@@ -3758,7 +3933,10 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
     except Exception as e:
         print(f"[WATCH] {group_key}: 발행 중 표시 실패(비차단): {e}")
     try:
-        return _apply_group_prices_core_inner(group_key, silent_jandi, ctx)
+        resp = _apply_group_prices_core_inner(group_key, silent_jandi, ctx)
+        if ctx["cleaned"]:
+            _reconcile_safe(group_key, ctx)    # 회차 끝 대조(12-10 #1210-9010b1)
+        return resp
     finally:
         _GROUP_BUSY_MEM.discard(group_key)
         try:
@@ -3786,6 +3964,13 @@ def _apply_group_prices_core(group_key, silent_jandi=False):
                     "\n".join(ctx["alerts"][:6]), "red", force=True)
             except Exception as e:
                 print(f"[WATCH] 판매가 변경 알림 실패: {e}")
+        if ctx.get("link_alerts"):
+            try:
+                send_jandi_notification(
+                    f"⚠️ 쿠팡 쿠폰 연결 실패 — {(load_config() or {}).get('product_groups', {}).get(group_key, {}).get('name', group_key)}",
+                    "\n".join(ctx["link_alerts"][:6]), "red", force=True)
+            except Exception as e:
+                print(f"[WATCH] 쿠폰 연결 실패 알림 실패: {e}")
 
 
 def _issue_entry(group_key, group, product_key, coupon_id, discount, sale, target, hours):
@@ -3808,7 +3993,8 @@ def _recheck_after_issue(api, group_key, group, product_key, vendor_item_id, cou
     if not sale_after or sale_after == sale_before:
         return out
     out["changed"] = True
-    cr = api.cancel_coupon(coupon_id)
+    _ok, _err = coupon_sure.cancel_sure(api, coupon_id)
+    cr = {"success": _ok, "error": _err}
     if not cr.get('success'):
         out["note"] = f"판매가가 {sale_before:,}→{sale_after:,} 로 바뀌었는데 쿠폰 {coupon_id} 끊기 실패"
         out["entry"] = _issue_entry(group_key, group, product_key, coupon_id, sale_before - target_price,
@@ -3816,6 +4002,7 @@ def _recheck_after_issue(api, group_key, group, product_key, vendor_item_id, cou
         return out
     out["coupon_id"] = None
     new_disc = sale_after - target_price
+    out["wanted_discount"] = new_disc if new_disc > 0 and check_floor_guard(sale_after - new_disc, effective_floor) else None
     if new_disc <= 0 or not check_floor_guard(sale_after - new_disc, effective_floor):
         out["note"] = (f"판매가가 쿠폰 내는 사이 {sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 끊었습니다"
                        f"(다시 낼 필요 없음/불가 — 쿠폰 없이 {sale_after:,}원)")
@@ -3835,10 +4022,10 @@ def _recheck_after_issue(api, group_key, group, product_key, vendor_item_id, cou
     else:
         if r2.get('coupon_id'):
             try:
-                api.cancel_coupon(r2['coupon_id'])
+                coupon_sure.cancel_sure(api, r2['coupon_id'])
             except Exception:
                 pass
-        out["note"] = (f"판매가가 쿠폰 내는 사이 {sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 끊었고 "
+        out["note"] = (f"판매가가 쿠폰 내는 사이{sale_before:,}→{sale_after:,} 로 바뀌어 쿠폰을 끊었고 "
                        f"다시 내기 실패 — 쿠폰 없이 {sale_after:,}원")
     return out
 
@@ -3907,6 +4094,20 @@ def _apply_group_prices_core_inner(group_key, silent_jandi=False, _watch_ctx=Non
     cancelled_coupons = cleanup.get('cancelled', [])
     blocked_coupons = cleanup.get('blocked', [])
     _watch_ctx["cleaned"] = True   # 이 그룹의 지난 쿠폰은 끊겼다 → 끝나면 기록을 새 쿠폰으로 바꾼다
+    _watch_ctx.setdefault("wanted", {})
+    _watch_ctx.setdefault("link_alerts", [])
+    skip_vids = {}
+    if cleanup.get('failed'):
+        try:
+            skip_vids = _keep_failed_cancels(api, group_key, group, cleanup['failed'], _watch_ctx)
+        except Exception as e:
+            print(f"[APPLY][KEEP] {group_key}: 옛 쿠폰 유지 처리 실패: {e}")
+            for c in cleanup['failed']:
+                mult = coupon_sure.multiplier_in(c.get('name'))
+                for _pk, _p in products.items():
+                    if isinstance(_p, dict) and _p.get('vendor_item_id') and mult and \
+                            price_watch.multiplier_of(_pk, _p) == mult:
+                        skip_vids[str(_p['vendor_item_id'])] = c['coupon_id']
 
     if cancelled_coupons:
         print(f"[APPLY] Cleaned up {len(cancelled_coupons)} old coupons")
@@ -4160,9 +4361,23 @@ def _apply_group_prices_core_inner(group_key, silent_jandi=False, _watch_ctx=Non
             })
             continue
         
+        # 있어야 할 쿠폰 — 회차 끝 대조가 안 붙었으면 한 번 더 낸다
+        _vid_key = str(vendor_item_id)
+        _watch_ctx["wanted"][_vid_key] = {"product": product_key, "discount": int(discount_amount),
+                                          "sale": int(actual_sale_price), "target": int(target_price),
+                                          "multiplier": multiplier}
+        if _vid_key in skip_vids:
+            results.append({
+                "product": product.get('name', product_key),
+                "vendor_item_id": vendor_item_id,
+                "success": False,
+                "error": f"옛 쿠폰 {skip_vids[_vid_key]} 끊기 실패 — 새 쿠폰 안 냄(옛 쿠폰 유지, 회차 끝 대조가 다시 봄)"
+            })
+            continue
+
         # 쿠폰 발행
         print(f"[COUPON] Creating: {product_key}, discount={discount_amount}, vendor_item_id={vendor_item_id}")
-        
+
         try:
             coupon_result = api.create_instant_coupon(
                 vendor_item_ids=[vendor_item_id],
@@ -4180,6 +4395,13 @@ def _apply_group_prices_core_inner(group_key, silent_jandi=False, _watch_ctx=Non
                 items_added = coupon_result.get('items_added', False)
                 expected_final = actual_sale_price - discount_amount
                 recheck_note = ""
+                if coupon_id and not items_added:
+                    # 안 붙은 새 쿠폰은 끊어 둔다(처리 중이던 연결이 뒤늦게 붙어 기록과 어긋나지 않게)
+                    try:
+                        _ok, _err = coupon_sure.cancel_sure(api, coupon_id)
+                        print(f"[COUPON] 안 붙은 새 쿠폰 {coupon_id} 끊기: {'됨' if _ok else _err}")
+                    except Exception as e:
+                        print(f"[COUPON] 안 붙은 새 쿠폰 {coupon_id} 끊기 실패: {e}")
                 if items_added and coupon_id:
                     _watch_ctx["entries"][str(vendor_item_id)] = _issue_entry(
                         group_key, group, product_key, coupon_id, discount_amount,
@@ -4202,6 +4424,11 @@ def _apply_group_prices_core_inner(group_key, silent_jandi=False, _watch_ctx=Non
                             _watch_ctx["entries"][str(vendor_item_id)] = rc["entry"]
                         else:
                             _watch_ctx["entries"].pop(str(vendor_item_id), None)
+                        if rc.get("wanted_discount"):
+                            _watch_ctx["wanted"][_vid_key].update(discount=int(rc["wanted_discount"]),
+                                                                  sale=int(rc["sale_after"]))
+                        elif rc.get("coupon_id") is None and "끊기 실패" not in (rc.get("note") or ""):
+                            _watch_ctx["wanted"].pop(_vid_key, None)
                         if rc.get("coupon_id") != coupon_id:
                             coupon_id = rc.get("coupon_id")
                             items_added = bool(coupon_id)

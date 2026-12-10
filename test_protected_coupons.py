@@ -17,7 +17,7 @@ class FakeAPI:
     def __init__(self, coupons):
         self._coupons = coupons
         self.cancelled = []
-    def get_coupons(self, status):
+    def get_coupons(self, status, page=1, size=50):   # 12-10 쪽 넘김 대응
         return {"success": True, "data": {"data": {"content": self._coupons}}}
     def cancel_coupon(self, coupon_id):
         self.cancelled.append(coupon_id)

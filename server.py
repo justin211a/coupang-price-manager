@@ -869,7 +869,9 @@ def load_config():
 
 # 사람이 정하는 정책 필드 — 자동 사이클은 이 값을 만들지도, 바꾸지도 않는다.
 # (auto-check 는 current_price·경쟁가·쿠폰상태만 갱신한다)
-POLICY_GROUP_KEYS = ('min_margin_krw', 'price_gap', 'price_direction', 'auto_mode', 'enabled')
+# 쿠폰 유지 칸(12-14)·discount_hours 도 사람 소유 — 회차 도중 PUT 한 값을 회차 끝 저장이 되돌리지 않게
+POLICY_GROUP_KEYS = ('min_margin_krw', 'price_gap', 'price_direction', 'auto_mode', 'enabled',
+                     'discount_hours', 'keep_unchanged_coupons', 'keep_min_remaining_minutes')
 POLICY_PRODUCT_KEYS = ('min_price', 'max_price', 'extra_discount', 'original_price')
 
 
